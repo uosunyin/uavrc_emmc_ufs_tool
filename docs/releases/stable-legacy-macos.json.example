@@ -1,0 +1,15 @@
+{
+  "x86_64": {
+    "version": "1.2.23",
+    "download_url": "https://oss.uavrc.uosun.cn/uavrc/dist/UAVRC_EMMC_UFS_Tool_v1.2.23_macos11_x86_64.dmg",
+    "sha256": "",
+    "size": 0,
+    "notes_zh": "macOS 11–12 Intel 兼容版。勿用于 macOS 13+ 或 Apple Silicon。",
+    "notes_en": "macOS 11–12 Intel compatibility build. Do not use on macOS 13+ or Apple Silicon.",
+    "force_update": false,
+    "enabled": true,
+    "platform": "macos",
+    "arch": "x86_64",
+    "channel": "stable-legacy"
+  }
+}

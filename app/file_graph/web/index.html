@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>文件图谱</title>
+  <style>
+    :root {
+      --bg: #F5F6F8;
+      --sidebar: #ECEEF2;
+      --card: #FFFFFF;
+      --border: #E5E7EB;
+      --text: #111827;
+      --muted: #6B7280;
+      --primary: #2563EB;
+      --primary-soft: rgba(37, 99, 235, 0.12);
+      --danger: #DC2626;
+      --success: #16A34A;
+      --warn: #D97706;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      font-family: Inter, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text);
+      overflow: hidden;
+      /* Qt WebEngine: native <select> can inflate document size; pin viewport */
+      position: fixed;
+      inset: 0;
+    }
+    #app {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      min-height: 0;
+    }
+    .toolbar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 10px 12px;
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .toolbar-more {
+      position: relative;
+      display: inline-flex;
+    }
+    .toolbar-more-menu {
+      position: absolute;
+      z-index: 90;
+      top: calc(100% + 4px);
+      left: 0;
+      min-width: 168px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+      box-shadow: 0 10px 28px rgba(17,24,39,.14);
+    }
+    .toolbar-more.open .toolbar-more-menu { display: flex; }
+    .toolbar-more-menu .btn {
+      width: 100%;
+      justify-content: flex-start;
+      text-align: left;
+      border-radius: 8px;
+    }
+    .toolbar h1 {
+      font-size: 14px; font-weight: 700; margin: 0 8px 0 0;
+      letter-spacing: -0.02em;
+    }
+    .spacer { flex: 1; }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 14px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background .15s, border-color .15s;
+    }
+    .btn:hover { border-color: #CBD5E1; background: #F9FAFB; }
+    .btn.primary {
+      background: var(--primary); color: #fff; border-color: var(--primary);
+    }
+    .btn.primary:hover { filter: brightness(1.05); }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .status {
+      font-size: 12px; color: var(--muted); min-width: 120px; text-align: right;
+    }
+    .main {
+      display: grid;
+      grid-template-columns: 240px 1fr 280px;
+      min-height: 0;
+      height: 100%;
+      overflow: hidden;
+    }
+    .panel {
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .panel.right {
+      border-right: none;
+      border-left: 1px solid var(--border);
+      background: var(--card);
+    }
+    .panel-hd {
+      padding: 12px 12px 8px;
+      font-size: 12px; font-weight: 700; color: var(--muted);
+      text-transform: uppercase; letter-spacing: .04em;
+      display: flex; align-items: center; gap: 8px;
+      min-height: 36px; box-sizing: border-box;
+    }
+    .panel-hd > span { flex: 1; min-width: 0; }
+    .panel-hd .btn-icon {
+      flex: 0 0 auto;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card, #fff);
+      color: var(--muted, #6b7280);
+      cursor: pointer;
+    }
+    .panel-hd .btn-icon svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+    }
+    .panel-hd .btn-icon:hover {
+      border-color: #93c5fd;
+      color: var(--primary, #2563eb);
+      background: #eff6ff;
+    }
+    .panel-hd .btn-icon:focus-visible {
+      outline: 2px solid var(--primary, #2563eb);
+      outline-offset: 1px;
+    }
+    .search {
+      margin: 0 12px 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card);
+      font-size: 13px;
+      outline: none;
+    }
+    .search:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+    .list {
+      overflow: auto; padding: 0 8px 12px; flex: 1;
+    }
+    .item {
+      display: flex; flex-direction: column; gap: 2px;
+      padding: 10px 10px;
+      margin-bottom: 4px;
+      border-radius: 8px;
+      cursor: pointer;
+      background: transparent;
+      border: 1px solid transparent;
+    }
+    .item:hover { background: rgba(255,255,255,.7); }
+    .item.active {
+      background: var(--card);
+      border-color: var(--border);
+      box-shadow: 0 1px 2px rgba(17,24,39,.04);
+    }
+    .item .name { font-size: 13px; font-weight: 600; }
+    .item .meta { font-size: 11px; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      margin-left: 6px;
+    }
+    #graph {
+      background: var(--bg);
+      min-height: 0;
+      min-width: 0;
+      position: relative;
+      overflow: hidden;
+    }
+    #network {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    .custom-select {
+      position: relative;
+      width: 100%;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 400;
+    }
+    .custom-select-trigger {
+      width: 100%;
+      min-height: 38px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--text);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      outline: none;
+    }
+    .custom-select-trigger::after {
+      content: "";
+      width: 7px;
+      height: 7px;
+      flex: 0 0 auto;
+      border-right: 2px solid #374151;
+      border-bottom: 2px solid #374151;
+      transform: rotate(45deg) translateY(-2px);
+      transition: transform .15s ease;
+    }
+    .custom-select.open .custom-select-trigger {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px var(--primary-soft);
+    }
+    .custom-select.open .custom-select-trigger::after {
+      transform: rotate(225deg) translate(-2px, -1px);
+    }
+    .custom-select-menu {
+      position: absolute;
+      z-index: 80;
+      top: calc(100% + 4px);
+      left: 0;
+      right: 0;
+      display: none;
+      max-height: 220px;
+      overflow-y: auto;
+      padding: 4px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fff;
+      box-shadow: 0 10px 28px rgba(17,24,39,.14);
+    }
+    .custom-select.open .custom-select-menu { display: block; }
+    .custom-select-option {
+      width: 100%;
+      padding: 8px 9px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+    .custom-select-option:hover,
+    .custom-select-option.active {
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+    .empty {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      color: var(--muted); font-size: 13px; pointer-events: none;
+      padding: 24px; text-align: center;
+    }
+    .detail {
+      padding: 12px; overflow: auto; flex: 1;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .detail .title { font-size: 15px; font-weight: 700; word-break: break-all; }
+    .detail .sub { font-size: 12px; color: var(--muted); word-break: break-all; }
+    label.field {
+      display: flex; flex-direction: column; gap: 4px;
+      font-size: 11px; color: var(--muted); font-weight: 600;
+    }
+    input[type=text], textarea {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+      color: var(--text);
+      background: #fff;
+      outline: none;
+    }
+    textarea { min-height: 80px; resize: vertical; }
+    input:focus, textarea:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px var(--primary-soft);
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .hint {
+      font-size: 11px; color: var(--muted); line-height: 1.5;
+      background: #F9FAFB; border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px;
+    }
+    .pill {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: #F3F4F6; color: var(--muted);
+    }
+    .pill.warn { background: #FEF3C7; color: var(--warn); }
+    .pill.ok { background: #DCFCE7; color: var(--success); }
+    .pill.miss { background: #FEE2E2; color: var(--danger); }
+    .pill.cloud {
+      background: rgba(22, 163, 74, 0.12);
+      color: var(--success);
+      border: 1px solid rgba(22, 163, 74, 0.35);
+    }
+    .pill.local {
+      background: #F3F4F6;
+      color: var(--muted);
+    }
+    .cloud-meta {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.45;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px dashed rgba(22, 163, 74, 0.45);
+      background: #F0FDF4;
+    }
+    .legend {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      font-size: 11px; color: var(--muted);
+      margin-right: 8px;
+    }
+    .legend i {
+      display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+      border: 2px solid #16A34A; background: #F0FDF4; vertical-align: -1px;
+      margin-right: 4px;
+    }
+    .quota-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      max-width: 320px;
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: #F9FAFB;
+      color: var(--text);
+      font-size: 11px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .quota-chip:hover { border-color: #CBD5E1; background: #fff; }
+    .quota-chip .quota-bar {
+      width: 56px; height: 6px; border-radius: 999px;
+      background: #E5E7EB; overflow: hidden; flex: 0 0 auto;
+    }
+    .quota-chip .quota-bar > i {
+      display: block; height: 100%; width: 0;
+      background: var(--primary); border-radius: 999px;
+    }
+    .quota-chip.muted { color: var(--muted); }
+    .quota-menu {
+      position: absolute;
+      z-index: 90;
+      top: calc(100% + 4px);
+      right: 0;
+      min-width: 148px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+      box-shadow: 0 10px 28px rgba(17,24,39,.14);
+    }
+    .quota-wrap { position: relative; display: inline-flex; }
+    .quota-wrap.open .quota-menu { display: flex; }
+    .quota-menu .btn {
+      width: 100%;
+      justify-content: flex-start;
+      text-align: left;
+      border-radius: 8px;
+    }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(17,24,39,.35);
+      display: none; align-items: center; justify-content: center; z-index: 50;
+    }
+    .modal-backdrop.show { display: flex; }
+    .modal {
+      background: var(--card); border-radius: 12px; width: 360px;
+      padding: 16px; border: 1px solid var(--border);
+      box-shadow: 0 12px 40px rgba(17,24,39,.15);
+    }
+    .modal h2 { margin: 0 0 12px; font-size: 15px; }
+    .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="toolbar">
+      <h1>文件图谱</h1>
+      <button class="btn primary" id="btnNewEntity">新建设备</button>
+      <button class="btn" id="btnAddFile">添加文件</button>
+      <button class="btn" id="btnCloudUpload" title="将当前设备关联文件上传到云端">同步到云端</button>
+      <div class="toolbar-more" id="toolbarMore">
+        <button class="btn" id="btnMore" type="button" aria-haspopup="menu" aria-expanded="false">更多 ▾</button>
+        <div class="toolbar-more-menu" role="menu">
+          <button class="btn" id="btnScan" type="button">立即扫描</button>
+          <button class="btn" id="btnOrphans" type="button">未关联文件</button>
+          <button class="btn" id="btnCloudRestore" type="button" title="从云端下载到本机 workspace">从云端恢复</button>
+          <button class="btn" id="btnRestoreWizard" type="button" title="拉取档案并按设备下载（换机）">一键恢复</button>
+          <button class="btn" id="btnVaultManager" type="button" title="云文件列表与回收站">文件管理</button>
+          <button class="btn" id="btnExpandQuota" type="button" title="续费会员以提升云空间">扩充容量</button>
+          <button class="btn" id="btnReloadUi" type="button" title="强制重新加载界面资源">刷新界面</button>
+        </div>
+      </div>
+      <div class="spacer"></div>
+      <div class="legend" title="绿色线框 = 云端已有对应文件"><i></i>已上云</div>
+      <div class="quota-wrap" id="quotaWrap">
+        <button type="button" class="quota-chip muted" id="quotaChip" title="云空间配额">
+          <span class="quota-bar" aria-hidden="true"><i id="quotaBarFill"></i></span>
+          <span id="quotaText">登录后查看容量</span>
+        </button>
+        <div class="quota-menu" role="menu">
+          <button class="btn" id="btnQuotaVault" type="button">文件管理</button>
+          <button class="btn" id="btnQuotaExpand" type="button">扩充容量</button>
+        </div>
+      </div>
+      <div class="status" id="statusText">就绪</div>
+      <div class="status" id="assetVerText" title="前端资源版本" style="min-width:auto;opacity:.75"></div>
+    </div>
+    <div class="main">
+      <aside class="panel">
+        <div class="panel-hd">
+          <span>设备档案</span>
+          <button
+            class="btn-icon"
+            id="btnPullProfile"
+            type="button"
+            title="从云端拉取设备档案（可多选；文件标缺失，不下载体）"
+            aria-label="从云端拉取设备档案"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7.5 17.5A4.5 4.5 0 0 1 8.2 8.6 5.5 5.5 0 0 1 18.7 10.2 3.5 3.5 0 0 1 19 17.5H7.5z"/>
+              <path d="M12 11.5v7"/>
+              <path d="M9.5 16.5 12 19l2.5-2.5"/>
+            </svg>
+          </button>
+        </div>
+        <input class="search" id="entitySearch" placeholder="搜索设备…" />
+        <div class="list" id="entityList"></div>
+      </aside>
+      <section id="graph">
+        <div id="network"></div>
+        <div class="empty" id="emptyHint">选择左侧设备，或新建一个中心档案节点</div>
+      </section>
+      <aside class="panel right">
+        <div class="panel-hd">节点详情</div>
+        <div class="detail" id="detailPane">
+          <div class="hint">点击图谱中的节点以查看与编辑备注、关联。</div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="entityModal">
+    <div class="modal">
+      <h2>新建设备档案</h2>
+      <label class="field">名称
+        <input type="text" id="newEntityName" placeholder="例如：Phantom 4 主板 / 某某手机" />
+      </label>
+      <label class="field" style="margin-top:10px">类型
+        <div class="custom-select" id="newEntityType" data-value="drone">
+          <button type="button" class="custom-select-trigger" aria-haspopup="listbox" aria-expanded="false">无人机</button>
+          <div class="custom-select-menu" role="listbox">
+            <button type="button" class="custom-select-option active" data-value="drone">无人机</button>
+            <button type="button" class="custom-select-option" data-value="phone_board">手机主板</button>
+            <button type="button" class="custom-select-option" data-value="robot_board">机器人主板</button>
+            <button type="button" class="custom-select-option" data-value="pc">电脑设备</button>
+            <button type="button" class="custom-select-option" data-value="storage">存储盘</button>
+            <button type="button" class="custom-select-option" data-value="other">其他</button>
+          </div>
+        </div>
+      </label>
+      <label class="field" style="margin-top:10px">备注
+        <textarea id="newEntityNote" placeholder="可选"></textarea>
+      </label>
+      <div class="actions">
+        <button class="btn" id="btnEntityCancel">取消</button>
+        <button class="btn primary" id="btnEntityOk">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="linkModal">
+    <div class="modal">
+      <h2>关联到设备</h2>
+      <label class="field">选择设备
+        <div class="custom-select" id="linkEntitySelect" data-value="">
+          <button type="button" class="custom-select-trigger" aria-haspopup="listbox" aria-expanded="false">请选择设备</button>
+          <div class="custom-select-menu" role="listbox"></div>
+        </div>
+      </label>
+      <div class="actions">
+        <button class="btn" id="btnLinkCancel">取消</button>
+        <button class="btn primary" id="btnLinkOk">关联</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script src="vis-network.min.js"></script>
+  <script src="graph.js"></script>
+</body>
+</html>

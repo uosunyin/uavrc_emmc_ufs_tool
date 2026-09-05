@@ -1,0 +1,10 @@
+{
+  "version": "1.2.19",
+  "download_url": "https://tool.uavrc.uosun.cn/dist/UAVRC_EMMC_UFS_Tool_Setup_v1.2.19.exe",
+  "sha256": "",
+  "size": 0,
+  "notes_zh": "正式版说明（中文）",
+  "notes_en": "Stable release notes (EN)",
+  "force_update": false,
+  "enabled": true
+}

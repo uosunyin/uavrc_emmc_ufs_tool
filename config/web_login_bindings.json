@@ -1,0 +1,48 @@
+{
+  "bindings": {
+    "camerasn_web_v1::u_8d4102d1745e": {
+      "app_id": "camerasn_web_v1",
+      "user_id": "u_8d4102d1745e",
+      "payload": {
+        "phoneMasked": "186****1361",
+        "savedAt": 1785848884474
+      }
+    },
+    "camerasn_pro_v2::u_8d4102d1745e": {
+      "app_id": "camerasn_pro_v2",
+      "user_id": "u_8d4102d1745e",
+      "payload": {
+        "phone": "18651111369",
+        "card_key": "TRIALZB7T14DXGJWR",
+        "card_code": "TRIALZB7T14DXGJWR",
+        "phoneMasked": "186****1369",
+        "expire_at": "2026-08-06 18:59:17",
+        "savedAt": 1785965612393
+      },
+      "active": true,
+      "updated_at": "2026-08-05T21:33:32.394940+00:00"
+    },
+    "camerasn_pro_v2::u_ea1e78f8167b": {
+      "app_id": "camerasn_pro_v2",
+      "user_id": "u_ea1e78f8167b",
+      "payload": {
+        "card_key": "CARDNWQS50XHLX4U",
+        "card_code": "CARDNWQS50XHLX4U",
+        "spec_id": "week_standard",
+        "spec_name": "周卡·标准",
+        "purchased_at": "2026-08-10T15:25:45.828008+00:00",
+        "source": "desktop_store_purchase",
+        "phone": "18651111500",
+        "phoneMasked": "186****1500",
+        "expire_at": "2026-08-17 23:26:26",
+        "savedAt": 1786495460362
+      },
+      "active": true,
+      "updated_at": "2026-08-12T00:44:20.363561+00:00"
+    }
+  },
+  "recent_dirs": {
+    "camerasn_pro_v2::u_8d4102d1745e": "partition_io",
+    "camerasn_pro_v2::u_ea1e78f8167b": "mipi_io"
+  }
+}

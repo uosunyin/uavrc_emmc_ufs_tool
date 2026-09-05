@@ -1,0 +1,10 @@
+{
+  "version": "1.2.23",
+  "download_url": "https://oss.uavrc.uosun.cn/uavrc/dist/UAVRC_EMMC_UFS_Tool_Setup_v1.2.23.exe",
+  "sha256": "0f9725c921dbc1525f3fe84babd1097cca34d48a8962f33e9b3d2931a29d1b31",
+  "size": 115191649,
+  "notes_zh": "正式版 1.2.23：在线更新本地包可复用；关闭客户端提示对齐设计规范（蓝主按钮/描边次按钮）。建议下载安装包覆盖升级。",
+  "notes_en": "Stable 1.2.23: reuse matching local Setup; close-client prompt aligned with design system. Recommended upgrade via the installer.",
+  "force_update": false,
+  "enabled": true
+}

@@ -1,0 +1,26 @@
+{
+  "arm64": {
+    "version": "1.2.23",
+    "download_url": "https://oss.uavrc.uosun.cn/uavrc/dist/UAVRC_EMMC_UFS_Tool_v1.2.23_macos_arm64.dmg",
+    "sha256": "",
+    "size": 0,
+    "notes_zh": "macOS arm64 测试通道说明",
+    "notes_en": "macOS arm64 beta channel notes",
+    "force_update": false,
+    "enabled": false,
+    "platform": "macos",
+    "arch": "arm64"
+  },
+  "x86_64": {
+    "version": "1.2.23",
+    "download_url": "https://oss.uavrc.uosun.cn/uavrc/dist/UAVRC_EMMC_UFS_Tool_v1.2.23_macos_x86_64.dmg",
+    "sha256": "",
+    "size": 0,
+    "notes_zh": "macOS Intel 测试通道说明",
+    "notes_en": "macOS Intel beta channel notes",
+    "force_update": false,
+    "enabled": false,
+    "platform": "macos",
+    "arch": "x86_64"
+  }
+}

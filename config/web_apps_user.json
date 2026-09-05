@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "updated_at": "2026-08-12T00:38:47.026743+00:00",
+  "apps": [
+    {
+      "id": "camerasn_pro_v2",
+      "source_type": "store",
+      "title_zh": "CameraSN-STAGE-V2",
+      "title_en": "CameraSN-STAGE-V2",
+      "description": "",
+      "icon": "",
+      "entry_url": "https://nuodot.com/camerasn_staging/",
+      "version": "1.0.0",
+      "installed_at": "2026-08-05T09:57:46.865234+00:00",
+      "updated_at": "2026-08-11T22:46:20.079484+00:00",
+      "enabled": true,
+      "bridge_required": true,
+      "allowlist_policy_id": "default",
+      "auth_mode": "hybrid",
+      "status": "ready"
+    },
+    {
+      "id": "camerasn_pro_v3",
+      "source_type": "store",
+      "title_zh": "CameraSN-PRO-V3",
+      "title_en": "CameraSN-PRO-V3",
+      "description": "",
+      "icon": "",
+      "entry_url": "https://nuodot.com/camerasn_pro_v2/",
+      "version": "1.5.29",
+      "installed_at": "2026-08-11T13:36:31.432440+00:00",
+      "updated_at": "2026-08-12T00:38:47.026367+00:00",
+      "enabled": true,
+      "bridge_required": true,
+      "allowlist_policy_id": "default",
+      "auth_mode": "hybrid",
+      "status": "ready"
+    }
+  ],
+  "hidden_builtin_ids": [
+    "camerapro_sn"
+  ]
+}

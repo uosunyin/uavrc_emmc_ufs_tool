@@ -1,0 +1,13 @@
+[Configuration]
+APVersion=GL3223/GL3224 update tool v1.0
+FWVersion=1209
+WriteEEP=0
+
+LockDeviceID=0
+LockDeviceNumber=1
+VID0=05E3
+PID0=0000
+
+LockFWID=0
+LockFWIDNumber=1
+FWID0=0000

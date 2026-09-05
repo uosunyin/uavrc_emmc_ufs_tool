@@ -1,0 +1,387 @@
+{
+  "_meta": {
+    "description": "桌面端按钮/菜单悬停提示文案。修改后重启应用生效。键名请勿改，只改 zh/en 文本。",
+    "wake_up_ms": 900,
+    "show_ms": 12000
+  },
+  "combo_disk": {
+    "zh": "选择当前要操作的物理磁盘。请先点击「扫描」刷新列表。",
+    "en": "Select the physical disk to work on. Click Scan to refresh the list first."
+  },
+  "btn_scan": {
+    "zh": "扫描本机物理磁盘列表，并刷新顶部设备下拉框。",
+    "en": "Scan physical disks and refresh the device dropdown."
+  },
+  "btn_auth_center": {
+    "zh": "打开登录与授权中心：邮箱登录/注册、卡密授权或查看账号信息。",
+    "en": "Open Login & License: email sign-in, card-key activation, or account summary."
+  },
+  "cb_mock": {
+    "zh": "开启后不读写真实物理盘，仅用于界面与流程演练（模拟模式）。",
+    "en": "When enabled, no real disk I/O; for UI/flow rehearsal only (mock mode)."
+  },
+  "btn_nav_toggle": {
+    "zh": "折叠或展开左侧导航栏。",
+    "en": "Collapse or expand the left navigation."
+  },
+  "nav_device": {
+    "zh": "读取设备：查看硬件信息与系统属性。",
+    "en": "Device: read hardware info and system properties."
+  },
+  "nav_partition": {
+    "zh": "分区操作：分析 GPT、导出/写入分区。",
+    "en": "Partition: analyze GPT, export/write partitions."
+  },
+  "nav_image": {
+    "zh": "镜像提取：从全盘镜像文件分析并导出/写入分区。",
+    "en": "Image extract: analyze a full-disk image and export/write partitions."
+  },
+  "nav_memdisk": {
+    "zh": "全盘读写：整盘读取到文件，或把镜像写回磁盘。",
+    "en": "Full-disk I/O: read whole disk to a file, or write an image back."
+  },
+  "nav_apps": {
+    "zh": "应用管理：安装/打开网页应用与应用商店。",
+    "en": "Apps: install/open web apps and the app store."
+  },
+  "nav_graph": {
+    "zh": "文件图谱：以设备为中心管理导出/备份/提取文件的关联与备注。",
+    "en": "File graph: device-centric links and notes for exported/backup/extracted files."
+  },
+  "btn_read_device_info": {
+    "zh": "读取当前磁盘的硬件与系统详细信息并显示在本页。",
+    "en": "Read detailed hardware/system info for the current disk."
+  },
+  "btn_detect_gpt": {
+    "zh": "检测当前磁盘是否识别到 GPT 分区，并显示分区数量。扫描或换盘后会自动检测。",
+    "en": "Check whether GPT partitions are recognized on the current disk and show the count. Runs automatically after scan or disk change."
+  },
+  "btn_analyze": {
+    "zh": "分析当前物理盘的 GPT 分区表，填充下方分区列表。",
+    "en": "Analyze GPT on the current physical disk and fill the partition table."
+  },
+  "combo_speed_mode": {
+    "zh": "读写速度策略：自动/保守/均衡/高速。影响分区与全盘传输节奏。",
+    "en": "I/O speed policy: Auto/Safe/Balanced/Fast. Affects partition and full-disk transfers."
+  },
+  "btn_mode_single": {
+    "zh": "单分区模式：对当前选中的一个分区执行导出或写入。",
+    "en": "Single mode: export/write the currently selected partition."
+  },
+  "btn_mode_batch": {
+    "zh": "批量模式：对勾选的多个分区执行批量导出或写入。",
+    "en": "Batch mode: export/write multiple checked partitions."
+  },
+  "btn_dump": {
+    "zh": "将当前选中分区导出为文件（需授权）。",
+    "en": "Export the selected partition to a file (license required)."
+  },
+  "btn_dump_batch": {
+    "zh": "将勾选的多个分区批量导出为文件（需授权）。",
+    "en": "Batch-export checked partitions to files (license required)."
+  },
+  "btn_backup_write": {
+    "zh": "先备份目标分区再写入新数据，降低误写风险（需授权，危险操作）。",
+    "en": "Backup the target partition, then write new data (license required; destructive)."
+  },
+  "btn_batch_write": {
+    "zh": "对勾选分区批量写入对应文件（需授权，危险操作）。",
+    "en": "Batch-write files into checked partitions (license required; destructive)."
+  },
+  "btn_part_more": {
+    "zh": "更多分区辅助操作：全选/反选/清空勾选、从备份恢复。",
+    "en": "More partition helpers: select all/invert/clear, restore from backup."
+  },
+  "act_check_all": {
+    "zh": "勾选列表中的全部分区。",
+    "en": "Check all partitions in the list."
+  },
+  "act_check_invert": {
+    "zh": "反转当前勾选状态。",
+    "en": "Invert the current check selection."
+  },
+  "act_check_clear": {
+    "zh": "清除全部分区勾选。",
+    "en": "Clear all partition checks."
+  },
+  "act_restore_backup": {
+    "zh": "从本地备份目录选择备份并恢复到分区（危险操作）。",
+    "en": "Restore a partition from a local backup (destructive)."
+  },
+  "btn_image_browse": {
+    "zh": "选择要分析的全盘镜像文件（.bin 等）。",
+    "en": "Choose a full-disk image file (.bin, etc.)."
+  },
+  "btn_image_analyze": {
+    "zh": "分析镜像内的 GPT 分区表（需授权）。",
+    "en": "Analyze GPT inside the image file (license required)."
+  },
+  "btn_img_mode_single": {
+    "zh": "镜像单分区模式：对当前选中分区导出或写入。",
+    "en": "Image single mode: export/write the selected partition."
+  },
+  "btn_img_mode_batch": {
+    "zh": "镜像批量模式：对勾选分区批量导出或写入。",
+    "en": "Image batch mode: export/write checked partitions."
+  },
+  "btn_img_dump": {
+    "zh": "从镜像导出当前选中分区（需授权）。",
+    "en": "Export the selected partition from the image (license required)."
+  },
+  "btn_img_dump_batch": {
+    "zh": "从镜像批量导出勾选分区（需授权）。",
+    "en": "Batch-export checked partitions from the image (license required)."
+  },
+  "btn_img_backup_write": {
+    "zh": "备份后写入镜像中的分区（需授权，危险操作）。",
+    "en": "Backup then write into an image partition (license required; destructive)."
+  },
+  "btn_img_batch_write": {
+    "zh": "批量写入镜像中的勾选分区（需授权，危险操作）。",
+    "en": "Batch-write checked image partitions (license required; destructive)."
+  },
+  "btn_img_more": {
+    "zh": "更多镜像分区辅助：全选/反选/清空、从备份恢复。",
+    "en": "More image helpers: select all/invert/clear, restore from backup."
+  },
+  "act_img_check_all": {
+    "zh": "勾选镜像分区列表中的全部项。",
+    "en": "Check all image partitions."
+  },
+  "act_img_check_invert": {
+    "zh": "反转镜像分区勾选。",
+    "en": "Invert image partition checks."
+  },
+  "act_img_check_clear": {
+    "zh": "清除镜像分区勾选。",
+    "en": "Clear image partition checks."
+  },
+  "act_img_restore": {
+    "zh": "从备份恢复到镜像分区（危险操作）。",
+    "en": "Restore an image partition from backup (destructive)."
+  },
+  "btn_mem_read": {
+    "zh": "将整块物理磁盘读取保存为镜像文件。",
+    "en": "Read the entire physical disk into an image file."
+  },
+  "btn_mem_write": {
+    "zh": "把镜像文件写入整块物理磁盘（危险操作，请确认目标盘）。",
+    "en": "Write an image file to the entire physical disk (destructive; confirm the target)."
+  },
+  "btn_mem_browse": {
+    "zh": "选择全盘读写使用的镜像文件路径。",
+    "en": "Choose the image file path for full-disk I/O."
+  },
+  "cb_mem_verify": {
+    "zh": "全盘写入完成后用 SHA256 校验写入结果。",
+    "en": "After full-disk write, verify with SHA256."
+  },
+  "cb_mem_dry": {
+    "zh": "仅预演全盘写入流程，不真正写盘。",
+    "en": "Preview the full-disk write flow without writing."
+  },
+  "btn_abort_task": {
+    "zh": "中止当前正在运行的读写/导出任务。",
+    "en": "Abort the currently running I/O or export task."
+  },
+  "act_settings": {
+    "zh": "打开首选项：目录、语言、速度默认值与更新通道等。",
+    "en": "Open Preferences: folders, language, default speed, update channel, etc."
+  },
+  "act_gl3224_upgrade": {
+    "zh": "启动 EMMC U3 PLUS 读卡器固件升级（安装包已内置；有新版可从清单更新；升级前请确保读卡器内无卡）。",
+    "en": "Launch EMMC U3 PLUS reader firmware upgrade (bundled; update from manifest when available; remove any card first)."
+  },
+  "act_check_update": {
+    "zh": "检查是否有新版本软件可更新。",
+    "en": "Check whether a newer app version is available."
+  },
+  "act_self_check": {
+    "zh": "运行发布自检，检查关键路径与运行环境是否就绪。",
+    "en": "Run release self-check for paths and runtime readiness."
+  },
+  "act_about": {
+    "zh": "查看软件名称、版本与组织信息。",
+    "en": "Show app name, version, and organization info."
+  },
+  "settings_btn_part_dir": {
+    "zh": "选择分区导入/导出文件的默认目录。",
+    "en": "Choose the default folder for partition import/export files."
+  },
+  "settings_btn_mem_dir": {
+    "zh": "选择全盘读写镜像文件的默认目录。",
+    "en": "Choose the default folder for full-disk image files."
+  },
+  "settings_btn_backup_dir": {
+    "zh": "选择分区备份文件的默认目录。",
+    "en": "Choose the default folder for partition backups."
+  },
+  "settings_combo_speed": {
+    "zh": "设置新建会话时默认的速度模式。",
+    "en": "Default speed mode for new sessions."
+  },
+  "settings_combo_lang": {
+    "zh": "切换界面语言（中文 / English）。",
+    "en": "Switch UI language (Chinese / English)."
+  },
+  "settings_combo_update_channel": {
+    "zh": "选择软件更新通道（正式 / 内测等）。",
+    "en": "Choose the software update channel (stable / staging, etc.)."
+  },
+  "settings_cb_eta": {
+    "zh": "传输进度预计剩余时间是否做平滑计算。",
+    "en": "Smooth the transfer ETA calculation."
+  },
+  "settings_cb_mock": {
+    "zh": "全局模拟模式开关（不读写真实物理盘）。",
+    "en": "Global mock mode (no real physical disk I/O)."
+  },
+  "settings_cb_mem_verify": {
+    "zh": "默认开启全盘写入后的 SHA256 校验。",
+    "en": "Default: verify after full-disk write with SHA256."
+  },
+  "settings_cb_mem_dry": {
+    "zh": "默认以 dry-run 预演全盘写入。",
+    "en": "Default: dry-run preview for full-disk write."
+  },
+  "settings_cb_auto_probe_mipi": {
+    "zh": "后台定时探测 MiPi USB 驱动/设备。关闭后仍可打开「工具」菜单或在对话框内手动刷新。",
+    "en": "Periodically probe MiPi USB driver/device in background. When off, Tools menu open or dialog refresh still works."
+  },
+  "settings_cb_auto_probe_emmc_u3": {
+    "zh": "后台定时刷新 EMMC U3 PLUS 菜单就绪状态。关闭后仍可在打开菜单/对话框时更新。",
+    "en": "Periodically refresh EMMC U3 PLUS menu readiness. When off, still updates on menu/dialog open."
+  },
+  "settings_btn_export": {
+    "zh": "把当前设置导出为 JSON 文件，便于备份或迁移。",
+    "en": "Export current settings to a JSON file for backup/migration."
+  },
+  "settings_btn_import": {
+    "zh": "从 JSON 文件导入设置并覆盖当前配置。",
+    "en": "Import settings from a JSON file and overwrite current config."
+  },
+  "settings_btn_reset": {
+    "zh": "恢复出厂默认设置（需确认）。",
+    "en": "Reset to factory-default settings (confirmation required)."
+  },
+  "auth_btn_send": {
+    "zh": "向填写的邮箱发送一次性验证码（可用于登录或注册）。",
+    "en": "Send a one-time code to the email (for sign-in or register)."
+  },
+  "auth_btn_verify": {
+    "zh": "用邮箱与验证码完成登录；新邮箱将自动注册。",
+    "en": "Sign in with email and code; new emails are registered automatically."
+  },
+  "auth_btn_card": {
+    "zh": "使用 16 位卡密为当前账号激活授权。",
+    "en": "Activate a license for this account with a 16-char card key."
+  },
+  "auth_btn_card_file": {
+    "zh": "从文本文件导入卡密并激活授权。",
+    "en": "Import a card key from a text file and activate the license."
+  },
+  "auth_btn_change_card": {
+    "zh": "更换卡密：进入卡密输入页以激活新授权。",
+    "en": "Change card key: open the activation page for a new license."
+  },
+  "auth_btn_logout": {
+    "zh": "退出登录并清除本机保存的令牌与授权缓存。",
+    "en": "Sign out and clear locally stored tokens and license cache."
+  },
+  "auth_le_email": {
+    "zh": "输入用于接收验证码的邮箱地址。",
+    "en": "Email address that will receive the verification code."
+  },
+  "auth_le_code": {
+    "zh": "填写邮箱中收到的验证码。",
+    "en": "Enter the verification code from your email."
+  },
+  "auth_le_card": {
+    "zh": "输入管理员发放的 16 位卡密。",
+    "en": "Enter the 16-character card key issued by your admin."
+  },
+  "auth_le_base": {
+    "zh": "API 后端地址（一般无需修改；高级排查时使用）。",
+    "en": "API backend URL (usually leave default; for advanced troubleshooting)."
+  },
+  "apps_btn_add": {
+    "zh": "手动添加已在白名单内的 HTTPS 网页应用入口。",
+    "en": "Manually add an allowlisted HTTPS web app entry URL."
+  },
+  "apps_btn_more": {
+    "zh": "更多应用操作：卸载/隐藏、显示已隐藏、同步商店、激活礼包卡、安装商店应用。",
+    "en": "More app actions: uninstall/hide, show hidden, sync store, activate gift card, install from store."
+  },
+  "apps_act_manage": {
+    "zh": "卸载当前选中应用，或隐藏/显示内置应用。",
+    "en": "Uninstall the selected app, or hide/show a built-in app."
+  },
+  "apps_act_show_hidden": {
+    "zh": "在列表中显示已被隐藏的内置应用。",
+    "en": "Show built-in apps that were hidden."
+  },
+  "apps_act_sync_store": {
+    "zh": "从服务器同步应用商店目录到本地缓存。",
+    "en": "Sync the app store catalog from the server into local cache."
+  },
+  "apps_act_activate_gift": {
+    "zh": "输入独立礼包卡密并激活；成功后可在商店点「领取」按礼包配置取卡（不授予桌面授权）。",
+    "en": "Enter a standalone gift card key to activate; then claim SKUs in the store (does not grant desktop license)."
+  },
+  "apps_btn_activate_gift": {
+    "zh": "激活礼包卡：输入卡密获得待领取权益，再到对应应用点「领取」。",
+    "en": "Activate a gift pack card to unlock claimable SKUs, then tap Claim on the app."
+  },
+  "apps_act_install_store": {
+    "zh": "从已同步的商店列表中选择并安装应用。",
+    "en": "Pick and install an app from the synced store list."
+  },
+  "apps_btn_nav_back": {
+    "zh": "浏览器后退。",
+    "en": "Go back in the web view."
+  },
+  "apps_btn_nav_fwd": {
+    "zh": "浏览器前进。",
+    "en": "Go forward in the web view."
+  },
+  "apps_btn_nav_reload": {
+    "zh": "刷新当前网页。",
+    "en": "Reload the current page."
+  },
+  "apps_btn_nav_home": {
+    "zh": "重新打开当前应用的入口页。",
+    "en": "Open the current app entry URL again."
+  },
+  "apps_btn_reconnect": {
+    "zh": "重新加载应用入口以尝试恢复宿主桥接连接。",
+    "en": "Reload the app entry to try reconnecting the host bridge."
+  },
+  "apps_btn_clear_login": {
+    "zh": "清除该网页应用的本地登录态（不影响宿主账号）。",
+    "en": "Clear this web app's local login state (host account unchanged)."
+  },
+  "apps_btn_app_detail": {
+    "zh": "打开当前商店应用的详情与完整更新记录。",
+    "en": "Open details and full release notes for the current store app."
+  },
+  "apps_btn_upgrade_store": {
+    "zh": "将当前商店应用升级到商店中的新版本。",
+    "en": "Upgrade the current store app to the newer catalog version."
+  },
+  "apps_btn_rollback_store": {
+    "zh": "将商店应用回滚到上一可用版本（若有）。",
+    "en": "Roll back the store app to the previous available version, if any."
+  },
+  "apps_store_install": {
+    "zh": "从应用商店安装此应用到本机。",
+    "en": "Install this app from the store onto this machine."
+  },
+  "apps_store_uninstall": {
+    "zh": "卸载已安装的商店应用。",
+    "en": "Uninstall this installed store app."
+  },
+  "apps_store_search": {
+    "zh": "按名称或 app_id 筛选商店应用。",
+    "en": "Filter store apps by title or app_id."
+  }
+}

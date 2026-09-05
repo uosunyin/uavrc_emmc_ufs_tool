@@ -1,0 +1,5 @@
+{
+  "version": "1.0.15",
+  "date": "2026-08-18",
+  "note": "entity-only initial overview; lazy-load device files and relations"
+}

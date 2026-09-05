@@ -1,0 +1,29 @@
+# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 2, 23, 0),
+    prodvers=(1, 2, 23, 0),
+    mask=0x3F,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+    ),
+  kids=[
+    StringFileInfo(
+      [
+      StringTable(
+        u'040904B0',
+        [StringStruct(u'CompanyName', u'Wu Entropy Alliance (UAVRC)'),
+        StringStruct(u'FileDescription', u'UAVRC EMMC UFS Tool'),
+        StringStruct(u'FileVersion', u'1.2.23.0'),
+        StringStruct(u'InternalName', u'UAVRC EMMC UFS Tool'),
+        StringStruct(u'LegalCopyright', u'Copyright (C) 2026 Wu Entropy Alliance'),
+        StringStruct(u'OriginalFilename', u'UAVRC_EMMC_UFS_Tool_v1.2.23.exe'),
+        StringStruct(u'ProductName', u'UAVRC EMMC UFS Tool'),
+        StringStruct(u'ProductVersion', u'1.2.23.0')])
+      ]),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)

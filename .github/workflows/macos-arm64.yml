@@ -1,0 +1,67 @@
+# Apple Silicon arm64 DMG. Does not cross-compile; runner must be macos-14 (arm64).
+# Intel DMG is built on an Intel Mac via ./build_macos.sh.
+# Operator guide: docs/GITHUB_MACOS_ARM64.md
+name: macos-arm64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "app/**"
+      - "packaging/**"
+      - "app/disk_backend/macos_helper_main.py"
+      - "tools/gpt_tool.py"
+      - "tools/check_macos_helper_bundle.py"
+      - "tools/repair_macos_webengine_bundle.py"
+      - "build_macos.sh"
+      - "requirements.txt"
+      - ".github/workflows/macos-arm64.yml"
+
+jobs:
+  build:
+    name: Build arm64 DMG
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Host arch
+        run: |
+          uname -m
+          python3 --version
+          test "$(uname -m)" = "arm64"
+
+      - name: Build DMG (ad-hoc unless secrets present)
+        env:
+          PYTHON: python3
+          UAVRC_CODESIGN_IDENTITY: ${{ secrets.UAVRC_CODESIGN_IDENTITY }}
+          UAVRC_NOTARY_PROFILE: ${{ secrets.UAVRC_NOTARY_PROFILE }}
+          UAVRC_NOTARIZE: ${{ secrets.UAVRC_NOTARIZE }}
+        run: ./build_macos.sh
+
+      - name: Privilege-helper bundle smoke
+        run: python3 tools/check_macos_helper_bundle.py --app "dist/UAVRC EMMC UFS Tool.app"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+# Optional notarization on CI:
+# 1. Create Developer ID Application certificate; export p12.
+# 2. Store keychain profile on a self-hosted Mac, or import p12 in a prior step
+#    (UAVRC_DEVELOPER_ID_P12 / UAVRC_DEVELOPER_ID_P12_PASSWORD) then
+#    xcrun notarytool store-credentials.
+# 3. Set repository secrets:
+#    - UAVRC_CODESIGN_IDENTITY  e.g. "Developer ID Application: Name (TEAMID)"
+#    - UAVRC_NOTARY_PROFILE     keychain profile name
+#    - UAVRC_NOTARIZE           "1"
+# Without these secrets the job still produces an ad-hoc signed DMG for smoke tests.

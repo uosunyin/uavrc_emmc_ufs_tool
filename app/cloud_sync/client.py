@@ -1,0 +1,289 @@
+"""HTTP client for /user/cloud/* using host-provided request callable."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, Optional
+
+
+class CloudSyncError(RuntimeError):
+    def __init__(self, code: str, message: str, detail: Optional[dict] = None):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.detail = detail or {}
+
+
+ApiRequestFn = Callable[..., Dict[str, Any]]
+
+
+class CloudSyncClient:
+    def __init__(self, api_request: ApiRequestFn, bearer_token_fn: Callable[[], str]):
+        self._api_request = api_request
+        self._bearer_token_fn = bearer_token_fn
+
+    def _token(self) -> str:
+        tok = (self._bearer_token_fn() or "").strip()
+        if not tok:
+            raise CloudSyncError("AUTH_006", "未登录")
+        return tok
+
+    def _call(self, method: str, path: str, payload: Optional[dict] = None, timeout: int = 60) -> Dict[str, Any]:
+        try:
+            res = self._api_request(method, path, payload, self._token(), timeout=timeout)
+        except TypeError:
+            # Older callables without timeout kw
+            res = self._api_request(method, path, payload, self._token(), timeout)
+        except RuntimeError as e:
+            msg = str(e)
+            if ": " in msg:
+                code, message = msg.split(": ", 1)
+                raise CloudSyncError(code.strip() or "CLOUD_002", message.strip() or msg) from e
+            raise CloudSyncError("CLOUD_002", msg) from e
+        except Exception as e:
+            raise CloudSyncError("CLOUD_002", str(e)) from e
+        if not isinstance(res, dict):
+            raise CloudSyncError("CLOUD_002", "接口返回异常")
+        if res.get("ok") is False:
+            err = res.get("error") or {}
+            raise CloudSyncError(
+                str(err.get("code") or "CLOUD_002"),
+                str(err.get("message") or "请求失败"),
+                err.get("detail") if isinstance(err.get("detail"), dict) else {},
+            )
+        data = res.get("data")
+        return data if isinstance(data, dict) else {}
+
+    def get_quota(self) -> Dict[str, Any]:
+        return self._call("GET", "/user/cloud/quota", None, timeout=20)
+
+    def get_profile(self) -> Dict[str, Any]:
+        return self._call("GET", "/user/cloud/profile", None, timeout=30)
+
+    def put_profile(self, payload: dict, version: Optional[int] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"payload": payload}
+        if version is not None:
+            body["version"] = int(version)
+        return self._call("PUT", "/user/cloud/profile", body, timeout=60)
+
+    def list_vault(self, entity_id: str = "") -> Dict[str, Any]:
+        q = f"?entity_id={urllib.parse.quote(entity_id)}" if entity_id else ""
+        return self._call("GET", f"/user/cloud/vault{q}", None, timeout=30)
+
+    def upload_file(
+        self,
+        path: str,
+        *,
+        entity_id: str = "",
+        logical_path: str = "",
+        display_name: str = "",
+        fingerprint: str = "",
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Dict[str, Any]:
+        abs_path = os.path.abspath(path)
+        if not os.path.isfile(abs_path):
+            raise CloudSyncError("CLOUD_404", "本地文件不存在")
+        size = os.path.getsize(abs_path)
+        sha = fingerprint or _sha256_file(abs_path, progress_cb=None)
+        presign = self._call(
+            "POST",
+            "/user/cloud/vault/presign-upload",
+            {
+                "sha256": sha,
+                "size": int(size),
+                "entity_id": entity_id or None,
+                "logical_path": logical_path or None,
+                "display_name": display_name or os.path.basename(abs_path),
+                "fingerprint": fingerprint or sha,
+            },
+            timeout=60,
+        )
+        if presign.get("instant"):
+            return presign
+        upload_url = str(presign.get("upload_url") or "")
+        headers = dict(presign.get("upload_headers") or {})
+        mode = str(presign.get("mode") or "")
+        object_key = str(presign.get("object_key") or "")
+        if not upload_url:
+            raise CloudSyncError("CLOUD_002", "未返回上传地址")
+        _put_file_to_url(
+            abs_path,
+            upload_url,
+            headers=headers,
+            bearer=self._token() if mode == "local_api" else None,
+            progress_cb=progress_cb,
+        )
+        return self._call(
+            "POST",
+            "/user/cloud/vault/complete",
+            {
+                "sha256": sha,
+                "size": int(size),
+                "object_key": object_key,
+                "entity_id": entity_id or None,
+                "logical_path": logical_path or None,
+                "display_name": display_name or os.path.basename(abs_path),
+                "fingerprint": fingerprint or sha,
+            },
+            timeout=60,
+        )
+
+    def download_ref(
+        self,
+        ref_id: str,
+        dest_path: str,
+        *,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> str:
+        info = self._call("POST", "/user/cloud/vault/presign-download", {"ref_id": ref_id}, timeout=30)
+        url = str(info.get("download_url") or "")
+        mode = str(info.get("mode") or "")
+        if not url:
+            raise CloudSyncError("CLOUD_002", "未返回下载地址")
+        os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+        _get_url_to_file(
+            url,
+            dest_path,
+            bearer=self._token() if mode == "local_api" else None,
+            progress_cb=progress_cb,
+        )
+        return dest_path
+
+    def delete_ref(self, ref_id: str) -> Dict[str, Any]:
+        """Soft-delete into recycle bin (default 30 days)."""
+        return self._call("DELETE", f"/user/cloud/vault/{ref_id}", None, timeout=30)
+
+    def list_trash(self, entity_id: str = "") -> Dict[str, Any]:
+        q = f"?entity_id={urllib.parse.quote(entity_id)}" if entity_id else ""
+        return self._call("GET", f"/user/cloud/vault/trash{q}", None, timeout=30)
+
+    def restore_trash(self, ref_id: str) -> Dict[str, Any]:
+        return self._call("POST", f"/user/cloud/vault/trash/{ref_id}/restore", None, timeout=30)
+
+    def purge_trash(self, ref_id: str) -> Dict[str, Any]:
+        """Permanently delete a trash ref; may remove blob if orphaned."""
+        return self._call("DELETE", f"/user/cloud/vault/trash/{ref_id}", None, timeout=30)
+
+    def purge_expired_trash(self) -> Dict[str, Any]:
+        return self._call("POST", "/user/cloud/vault/trash/purge-expired", None, timeout=60)
+
+    def delete_profile_entity(self, entity_id: str, *, trash_refs: bool = True) -> Dict[str, Any]:
+        q = "trash_refs=1" if trash_refs else "trash_refs=0"
+        eid = urllib.parse.quote(str(entity_id or "").strip(), safe="")
+        return self._call("DELETE", f"/user/cloud/profile/entities/{eid}?{q}", None, timeout=60)
+
+    def get_device_snapshot(self, fingerprint: str) -> Dict[str, Any]:
+        return self._call(
+            "GET",
+            f"/user/cloud/device-snapshot?fingerprint={urllib.parse.quote(fingerprint or '', safe='')}",
+            None,
+            timeout=30,
+        )
+
+    def put_device_snapshot(self, fingerprint: str, payload: dict) -> Dict[str, Any]:
+        return self._call(
+            "PUT",
+            "/user/cloud/device-snapshot",
+            {"fingerprint": fingerprint, "payload": payload},
+            timeout=60,
+        )
+
+
+def _sha256_file(path: str, progress_cb: Optional[Callable[[int, int], None]] = None) -> str:
+    h = hashlib.sha256()
+    total = os.path.getsize(path)
+    done = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            done += len(chunk)
+            if progress_cb:
+                progress_cb(done, total)
+    return h.hexdigest()
+
+
+def _put_file_to_url(
+    path: str,
+    url: str,
+    *,
+    headers: Dict[str, str],
+    bearer: Optional[str],
+    progress_cb: Optional[Callable[[int, int], None]],
+) -> None:
+    from http_ssl import urlopen_verified
+
+    size = os.path.getsize(path)
+    hdrs = dict(headers or {})
+    if bearer:
+        hdrs["Authorization"] = f"Bearer {bearer}"
+    hdrs["Content-Length"] = str(size)
+
+    class _SizedFile:
+        def __init__(self, fp, total: int):
+            self._fp = fp
+            self._total = total
+            self._sent = 0
+
+        def read(self, n: int = -1):
+            chunk = self._fp.read(n)
+            if chunk and progress_cb:
+                self._sent += len(chunk)
+                progress_cb(self._sent, self._total)
+            return chunk
+
+        def __len__(self) -> int:
+            return self._total
+
+    with open(path, "rb") as fp:
+        body = _SizedFile(fp, size)
+        req = urllib.request.Request(url, data=body, headers=hdrs, method="PUT")
+        try:
+            with urlopen_verified(req, timeout=3600 * 6) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            body_txt = e.read().decode("utf-8", "ignore")
+            raise CloudSyncError("CLOUD_002", f"上传失败 HTTP {e.code}: {body_txt or e.reason}")
+
+
+def _get_url_to_file(
+    url: str,
+    dest: str,
+    *,
+    bearer: Optional[str],
+    progress_cb: Optional[Callable[[int, int], None]],
+) -> None:
+    from http_ssl import urlopen_verified
+
+    hdrs: Dict[str, str] = {}
+    if bearer:
+        hdrs["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    tmp = dest + ".partial"
+    try:
+        with urlopen_verified(req, timeout=3600) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            with open(tmp, "wb") as f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        progress_cb(done, total or done)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise

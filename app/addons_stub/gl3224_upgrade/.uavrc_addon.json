@@ -1,0 +1,13 @@
+{
+  "id": "gl3224_upgrade",
+  "name": "EMMC U3 PLUS",
+  "version": "stub",
+  "kind": "desktop_addon",
+  "exe": "FWUpgradeTool.exe",
+  "stub": true,
+  "required_paths": ["FWUpgradeTool.exe"],
+  "hardware": {
+    "usb_vid": "05E3"
+  },
+  "notes": "Detection stub only; download full package via GET /addons/manifest."
+}

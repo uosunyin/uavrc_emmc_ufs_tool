@@ -1,0 +1,26 @@
+{
+  "arm64": {
+    "version": "1.2.23",
+    "download_url": "https://oss.uavrc.uosun.cn/uavrc/dist/UAVRC_EMMC_UFS_Tool_v1.2.23_macos_arm64.dmg",
+    "sha256": "",
+    "size": 0,
+    "notes_zh": "macOS Apple Silicon（arm64）正式版说明",
+    "notes_en": "macOS Apple Silicon (arm64) stable release notes",
+    "force_update": false,
+    "enabled": true,
+    "platform": "macos",
+    "arch": "arm64"
+  },
+  "x86_64": {
+    "version": "1.2.23",
+    "download_url": "https://oss.uavrc.uosun.cn/uavrc/dist/UAVRC_EMMC_UFS_Tool_v1.2.23_macos_x86_64.dmg",
+    "sha256": "",
+    "size": 0,
+    "notes_zh": "macOS Intel（x86_64）正式版说明",
+    "notes_en": "macOS Intel (x86_64) stable release notes",
+    "force_update": false,
+    "enabled": true,
+    "platform": "macos",
+    "arch": "x86_64"
+  }
+}

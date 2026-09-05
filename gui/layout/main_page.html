@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>UAVRC 硬件上位机工具</title>
+    <!-- Font Awesome 6 -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <!-- Google Fonts Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,500;14..32,600;14..32,700&display=swap" rel="stylesheet">
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background: #eef2f8;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .app-container {
+            width: 1400px;
+            max-width: 98vw;
+            height: 90vh;
+            min-height: 750px;
+            background: #ffffff;
+            border-radius: 20px;
+            box-shadow: 0 20px 35px -10px rgba(0,0,0,0.2);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        /* ========= 顶部栏全新设计 ========= */
+        .titlebar {
+            background: #ffffff;
+            border-bottom: 1px solid #e9edf2;
+            padding: 0 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            height: 56px;
+            flex-shrink: 0;
+        }
+        .logo-area {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-weight: 700;
+            font-size: 18px;
+            color: #0f2b3d;
+        }
+        .logo-area i {
+            font-size: 24px;
+            color: #0f6cbd;
+        }
+        /* 浏览器控制按钮组 (中间) */
+        .browser-controls {
+            display: flex;
+            gap: 8px;
+            background: #f1f5f9;
+            padding: 4px 12px;
+            border-radius: 40px;
+        }
+        .browser-btn {
+            background: transparent;
+            border: none;
+            width: 32px;
+            height: 32px;
+            border-radius: 32px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            color: #3a546d;
+            transition: all 0.2s;
+            font-size: 16px;
+        }
+        .browser-btn:hover {
+            background: #e2e8f0;
+            color: #0f6cbd;
+        }
+        .browser-btn:active { transform: scale(0.96); }
+        .browser-btn.disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+            pointer-events: none;
+        }
+        /* 右侧菜单组 */
+        .menu-icons {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+        }
+        .icon-btn {
+            background: transparent;
+            border: none;
+            width: 36px;
+            height: 36px;
+            border-radius: 36px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            color: #3a546d;
+            font-size: 18px;
+            transition: all 0.2s;
+        }
+        .icon-btn:hover {
+            background: #eef2ff;
+            color: #0f6cbd;
+        }
+        .auth-badge {
+            background: #edf4fc;
+            border-radius: 40px;
+            padding: 5px 14px;
+            font-size: 12px;
+            font-weight: 500;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            cursor: pointer;
+            margin-left: 4px;
+        }
+        .auth-badge i { color: #2ecc71; }
+
+        /* 主体布局 */
+        .main-grid {
+            display: flex;
+            flex: 1;
+            overflow: hidden;
+        }
+
+        /* 左侧面板 (设备 + 核心操作 + 应用列表) 保持不变 */
+        .left-panel {
+            width: 280px;
+            background: #f9fbfe;
+            border-right: 1px solid #e6ecf3;
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+            flex-shrink: 0;
+        }
+        .device-section {
+            padding: 20px 16px 12px;
+            border-bottom: 1px solid #eef2f8;
+        }
+        .section-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: #5c7a9a;
+            letter-spacing: 0.5px;
+            margin-bottom: 12px;
+            display: flex;
+            justify-content: space-between;
+        }
+        .device-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .device-item {
+            background: white;
+            border-radius: 14px;
+            padding: 10px 12px;
+            border: 1px solid #e2e8f0;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .device-item:hover { border-color: #9bb7d4; background: #ffffff; }
+        .device-item.active-device {
+            border-left: 4px solid #0f6cbd;
+            background: #f0f6ff;
+        }
+        .device-name { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 8px; }
+        .device-detail { font-size: 11px; color: #5f7f9e; margin-top: 5px; }
+        .online-badge { color: #2ecc71; font-size: 10px; }
+        .offline-badge { color: #e67e22; }
+
+        /* 三个核心操作按钮 */
+        .action-buttons {
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            border-bottom: 1px solid #eef2f8;
+        }
+        .action-btn {
+            background: white;
+            border: 1px solid #cfddee;
+            border-radius: 30px;
+            padding: 10px 0;
+            font-size: 13px;
+            font-weight: 500;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .action-btn i { margin-right: 8px; }
+        .action-btn.active-action {
+            background: #0f6cbd;
+            border-color: #0f6cbd;
+            color: white;
+        }
+
+        .apps-panel {
+            flex: 1;
+            padding: 16px;
+        }
+        .apps-header {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 12px;
+        }
+        .app-item {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 10px 12px;
+            border-radius: 12px;
+            cursor: pointer;
+            font-size: 13px;
+            transition: background 0.2s;
+        }
+        .app-item:hover { background: #eef2ff; }
+
+        /* 中央区域 */
+        .center-area {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            background: #ffffff;
+        }
+        .content-header {
+            padding: 12px 24px;
+            border-bottom: 1px solid #edf2f7;
+            font-weight: 600;
+            background: #ffffff;
+            font-size: 14px;
+        }
+        .scroll-content {
+            flex: 1;
+            overflow-y: auto;
+            padding: 20px 24px;
+        }
+
+        /* 设备信息卡片 */
+        .device-info-card {
+            background: #f9fafc;
+            border-radius: 24px;
+            padding: 24px;
+            border: 1px solid #eef2f8;
+        }
+        .info-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 16px 32px;
+            margin-top: 20px;
+        }
+        .info-item {
+            display: flex;
+            justify-content: space-between;
+            border-bottom: 1px solid #e6edf4;
+            padding: 10px 0;
+        }
+        .info-label { font-weight: 600; color: #2c3e50; }
+        .info-value { color: #1e4663; font-family: monospace; }
+
+        /* 分区表格 */
+        .data-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+        .data-table th, .data-table td {
+            padding: 10px 6px;
+            border-bottom: 1px solid #ecf3fa;
+            text-align: left;
+        }
+        .data-table th { background: #f8fafd; font-weight: 600; color: #1e2f3e; }
+        .checkbox-col { width: 28px; }
+        .status-badge { font-size: 11px; color: #6c8dae; }
+        .progress-integrated {
+            margin-top: 24px;
+            background: #f8fafc;
+            border-radius: 20px;
+            padding: 16px 20px;
+            border: 1px solid #e6edf4;
+        }
+        .progress-bar-bg {
+            background: #e2e8f0;
+            border-radius: 20px;
+            height: 8px;
+            overflow: hidden;
+        }
+        .progress-fill {
+            width: 0%;
+            height: 100%;
+            background: #0f6cbd;
+            border-radius: 20px;
+            transition: width 0.2s;
+        }
+        .progress-stats {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 8px;
+            font-size: 12px;
+        }
+        button {
+            background: #0f6cbd;
+            border: none;
+            color: white;
+            padding: 8px 16px;
+            border-radius: 30px;
+            font-weight: 500;
+            cursor: pointer;
+        }
+        button.secondary { background: #e2e8f0; color: #1e2f3e; }
+
+        .harddisk-panel {
+            background: #f9fafc;
+            border-radius: 24px;
+            padding: 24px;
+        }
+
+        /* 网页应用 iframe 容器 */
+        .webapp-iframe-container {
+            width: 100%;
+            height: 100%;
+            min-height: 500px;
+            background: white;
+            border-radius: 16px;
+            border: 1px solid #eef2f8;
+            overflow: hidden;
+        }
+        iframe.webapp-frame {
+            width: 100%;
+            height: 100%;
+            border: none;
+        }
+
+        /* 独立日志区 */
+        .log-area {
+            background: #1e2a3a;
+            color: #ccdeee;
+            border-top: 1px solid #2c3e4e;
+            padding: 10px 20px;
+            font-family: 'Monaco', monospace;
+            font-size: 12px;
+            height: 140px;
+            overflow-y: auto;
+            flex-shrink: 0;
+        }
+        .log-line {
+            border-bottom: 1px solid #2c3e4e;
+            padding: 4px 0;
+            font-family: monospace;
+        }
+
+        /* 设备状态悬浮栏 */
+        .device-status-bar {
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            background: #1f2f3ecc;
+            backdrop-filter: blur(10px);
+            border-radius: 40px;
+            padding: 8px 18px;
+            font-size: 12px;
+            color: white;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            z-index: 200;
+            pointer-events: none;
+            font-weight: 500;
+        }
+
+        /* 模态框 (邮箱登录) */
+        .modal {
+            position: fixed;
+            top:0;left:0;
+            width:100%;height:100%;
+            background: rgba(0,0,0,0.5);
+            backdrop-filter: blur(4px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+            visibility: hidden;
+            opacity: 0;
+            transition: 0.2s;
+        }
+        .modal.active {
+            visibility: visible;
+            opacity: 1;
+        }
+        .modal-card {
+            background: white;
+            width: 440px;
+            border-radius: 28px;
+            padding: 28px;
+        }
+        .input-field { margin-bottom: 16px; }
+        .input-field input { width: 100%; padding: 12px; border-radius: 14px; border:1px solid #cfdee9; }
+        .flex-btns { display: flex; gap: 12px; margin-top: 12px; justify-content: flex-end; }
+        .toast-msg {
+            position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%);
+            background: #1e2f3e; color: white; padding: 8px 24px; border-radius: 40px; font-size: 13px; z-index: 1100; opacity: 0; transition: 0.2s;
+        }
+    </style>
+</head>
+<body>
+<div class="app-container">
+    <!-- 全新顶部栏：左LOGO 中浏览器控件 右菜单+授权 -->
+    <div class="titlebar">
+        <div class="logo-area">
+            <i class="fas fa-microchip"></i> <span>UAVRC</span>
+        </div>
+        <!-- 浏览器控制按钮组 (网页应用时启用) -->
+        <div class="browser-controls" id="browserControls">
+            <button class="browser-btn" id="browserBackBtn" title="后退"><i class="fas fa-arrow-left"></i></button>
+            <button class="browser-btn" id="browserForwardBtn" title="前进"><i class="fas fa-arrow-right"></i></button>
+            <button class="browser-btn" id="browserReloadBtn" title="刷新"><i class="fas fa-sync-alt"></i></button>
+            <button class="browser-btn" id="browserDownloadBtn" title="下载当前页面资源"><i class="fas fa-download"></i></button>
+        </div>
+        <div class="menu-icons">
+            <button class="icon-btn" id="menuSettings" title="设置"><i class="fas fa-cog"></i></button>
+            <button class="icon-btn" id="menuTools" title="工具"><i class="fas fa-wrench"></i></button>
+            <button class="icon-btn" id="menuHelp" title="帮助"><i class="fas fa-question-circle"></i></button>
+            <div class="auth-badge" id="authBadgeBtn" title="登录/授权">
+                <i class="fas fa-envelope"></i> <span id="authStatusText">未登录</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="main-grid">
+        <!-- 左侧面板保持不变 -->
+        <div class="left-panel">
+            <div class="device-section">
+                <div class="section-title"><span><i class="fas fa-plug"></i> 可用设备</span> <i class="fas fa-sync-alt" style="cursor:pointer;" id="scanDevicesBtn" title="扫描磁盘"></i></div>
+                <div class="device-list" id="deviceListContainer">
+                    <div class="device-item" data-device-path="PhysicalDrive0" data-device-name="KINGSTON SNV3S1000G" data-device-type="pc">
+                        <div class="device-name"><i class="fas fa-hdd"></i> KINGSTON SNV3S1000G <span class="online-badge"><i class="fas fa-circle"></i> 在线</span></div>
+                        <div class="device-detail">931.5 GB | NVMe | SCSI</div>
+                    </div>
+                    <div class="device-item active-device" data-device-path="PhysicalDrive3" data-device-name="Generic MassStorageClass" data-device-type="dji">
+                        <div class="device-name"><i class="fas fa-usb"></i> Generic MassStorageClass <span class="online-badge"><i class="fas fa-circle"></i> 在线</span></div>
+                        <div class="device-detail">58.2 GB | USB | GPT已分析</div>
+                    </div>
+                    <div class="device-item" data-device-path="PhysicalDrive1" data-device-name="USB Storage Device" data-device-type="generic">
+                        <div class="device-name"><i class="fas fa-sd-card"></i> USB Storage Device <span class="offline-badge"><i class="fas fa-exclamation-triangle"></i> 离线</span></div>
+                        <div class="device-detail">250 GB | 未连接</div>
+                    </div>
+                </div>
+            </div>
+            <div class="action-buttons">
+                <div class="action-btn active-action" data-action="deviceInfo"><i class="fas fa-microchip"></i> 读取设备信息</div>
+                <div class="action-btn" data-action="partition"><i class="fas fa-table-list"></i> 分区操作</div>
+                <div class="action-btn" data-action="harddisk"><i class="fas fa-database"></i> 硬盘读写</div>
+            </div>
+            <div class="apps-panel">
+                <div class="apps-header">
+                    <span class="section-title"><i class="fas fa-th-large"></i> 网页应用 (桥接模式)</span>
+                    <i class="fas fa-plus-circle" id="addAppMockBtn" style="color:#0f6cbd; cursor:pointer;" title="加载应用"></i>
+                </div>
+                <div id="appListArea">
+                    <div class="app-item" data-app-name="CameraProSN" data-app-url="about:blank" data-app-content="cam"><i class="fas fa-camera"></i> CameraProSN</div>
+                    <div class="app-item" data-app-name="参数计算器" data-app-url="about:blank" data-app-content="calc"><i class="fas fa-calculator"></i> 参数计算器</div>
+                    <div class="app-item" data-app-name="固件校验工具" data-app-url="about:blank" data-app-content="fw"><i class="fas fa-check-double"></i> 固件校验工具</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 中央区域 -->
+        <div class="center-area">
+            <div class="content-header" id="centerHeader">
+                <span><i class="fas fa-info-circle"></i> <strong id="currentActionTitle">读取设备信息</strong> | 当前设备: <span id="currentDeviceName">Generic MassStorageClass</span></span>
+            </div>
+            <div class="scroll-content" id="mainWorkArea">
+                <!-- 设备信息页面 -->
+                <div id="deviceInfoPanel" class="active-panel">
+                    <div class="device-info-card">
+                        <h3><i class="fas fa-server"></i> 设备详细信息</h3>
+                        <div class="info-grid" id="deviceInfoGrid"></div>
+                        <div style="margin-top: 24px;"><button id="refreshDeviceInfoBtn" class="secondary"><i class="fas fa-sync-alt"></i> 刷新设备信息</button></div>
+                    </div>
+                </div>
+                <!-- 分区操作页面 -->
+                <div id="partitionPanel" style="display: none;">
+                    <div style="margin-bottom: 16px; display: flex; gap: 12px;">
+                        <button id="analyzeGptBtn"><i class="fas fa-chart-pie"></i> 分析分区(GPT)</button>
+                        <button id="batchExportBtn" class="secondary">批量导出(只读)</button>
+                        <button id="batchWriteBtn" class="secondary">批量写入(多文件)</button>
+                    </div>
+                    <div style="overflow-x: auto;">
+                        <table class="data-table" id="partitionTable">
+                            <thead><tr><th class="checkbox-col"><input type="checkbox" id="selectAllCheckbox"></th><th>#</th><th>分区名称</th><th>起始LBA(hex)</th><th>结束LBA(hex)</th><th>起始偏移</th><th>大小</th><th>读出状态</th><th>文件路径</th><th>写入状态</th></tr></thead>
+                            <tbody id="partitionTbody"></tbody>
+                        </table>
+                    </div>
+                    <div class="progress-integrated">
+                        <div class="progress-bar-bg"><div class="progress-fill" id="taskProgressFill"></div></div>
+                        <div class="progress-stats"><span>进度: <span id="progressPercent">0</span>%</span><span>速度: <span id="speedValue">0</span> KB/s</span><span>预计剩余: <span id="etaValue">--</span></span><span>阶段: <span id="phaseText">空闲</span></span></div>
+                        <div style="margin-top:12px;"><button id="abortTaskBtn" style="background:#c2410c;">中止任务</button></div>
+                    </div>
+                </div>
+                <!-- 硬盘读写页面 -->
+                <div id="harddiskPanel" style="display: none;">
+                    <div class="harddisk-panel">
+                        <h4><i class="fas fa-database"></i> 硬盘底层读写</h4>
+                        <div style="margin: 16px 0;"><button id="readHddBtn">读取扇区</button> <button id="writeHddBtn">写入扇区</button></div>
+                        <div>起始LBA: <input id="lbaStart" placeholder="0" value="0"> 扇区数: <input id="sectorCount" placeholder="1024" value="1024"></div>
+                    </div>
+                    <div class="progress-integrated" style="margin-top: 20px;">
+                        <div class="progress-bar-bg"><div class="progress-fill" id="hddProgressFill"></div></div>
+                        <div class="progress-stats"><span>进度: <span id="hddProgressPercent">0</span>%</span><span>速度: <span id="hddSpeed">0</span> KB/s</span><span>剩余: <span id="hddEta">--</span></span></div>
+                    </div>
+                </div>
+                <!-- 网页应用容器 (iframe 实现真实浏览器控件) -->
+                <div id="webappContainer" style="display: none; width:100%; height:100%;">
+                    <div class="webapp-iframe-container">
+                        <iframe id="webappIframe" class="webapp-frame" src="about:blank" sandbox="allow-same-origin allow-scripts allow-popups allow-forms allow-modals"></iframe>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 独立日志区 -->
+    <div class="log-area" id="logPanel">
+        <div class="log-line">[系统] 工具启动完成，顶部支持浏览器控件（网页应用模式）</div>
+        <div class="log-line">[15:10:13] 扫描磁盘: 发现4个存储设备。</div>
+        <div class="log-line">[15:10:18] 当前选中设备: Generic MassStorageClass</div>
+    </div>
+</div>
+
+<div class="device-status-bar" id="deviceStatusFloat">
+    <i class="fas fa-plug"></i> 当前连接: <span id="floatDeviceName">Generic MassStorageClass</span> <span style="color:#2ecc71;">● 在线</span>
+</div>
+
+<!-- 邮箱登录模态框 -->
+<div id="loginModal" class="modal">
+    <div class="modal-card">
+        <h3><i class="fas fa-envelope"></i> 登录与授权</h3>
+        <div class="input-field"><label>邮箱</label><input type="email" id="loginEmail" placeholder="your@email.com"></div>
+        <div class="input-field"><label>验证码</label><div style="display:flex; gap:8px;"><input id="verifCode" placeholder="验证码"><button id="sendCodeBtn" type="button" style="background:#4b6f8e;">发送验证码</button></div></div>
+        <div class="flex-btns"><button id="doLoginBtn">登录验证</button><button id="queryAuthBtn" class="secondary">查询授权状态</button><button id="closeLoginModal" class="secondary">关闭</button></div>
+        <div style="margin-top:16px; font-size:12px; background:#f4f9fe; padding:10px; border-radius:16px;" id="authInfoPanel">当前未登录，请使用邮箱登录。</div>
+    </div>
+</div>
+<div class="toast-msg" id="toastMsg">提示</div>
+
+<script>
+    // ---------- 全局状态 ----------
+    let authActive = false;
+    let currentUser = null;
+    let currentDevice = { path: "PhysicalDrive3", name: "Generic MassStorageClass", type: "dji", size: "58.2GB" };
+    let activeAction = "deviceInfo"; // deviceInfo, partition, harddisk
+    let currentWebAppIframe = document.getElementById('webappIframe');
+    let currentWebAppName = null;
+    let iframeHistoryStack = [];
+    let iframeCurrentIndex = -1;
+
+    // 设备信息数据库
+    const deviceInfoMap = {
+        "Generic MassStorageClass": { deviceModel: "General MassStorageClass (58.2GB)", programmerSN: "DJI-SN-2381A9F2", firmwareVersion: "1209", manufacturer: "DJI", model: "And", cpu: "eagle3_wa234", colorOS: "ColorOS_V3.2", romVersion: "eagle3_wa234-userdebugging 91D1A.180720.03116626 test-keys", androidVersion: "9" },
+        "KINGSTON SNV3S1000G": { deviceModel: "KINGSTON SNV3S1000G (931.5GB)", programmerSN: "SNV3_2023A1B2C3", firmwareVersion: "SDQ00103", manufacturer: "Kingston", model: "SNV3S1000G", cpu: "Phison PS5021", colorOS: "N/A", romVersion: "KST_2024.01", androidVersion: "N/A (SSD)" },
+        "USB Storage Device": { deviceModel: "USB Storage Device (250GB)", programmerSN: "USB-0000-1111", firmwareVersion: "1.00", manufacturer: "Generic", model: "USB3.0", cpu: "Unknown", colorOS: "N/A", romVersion: "2023.08", androidVersion: "N/A" }
+    };
+
+    function addLog(msg) { const logDiv = document.getElementById('logPanel'); const line = document.createElement('div'); line.className = 'log-line'; line.innerText = `[${new Date().toLocaleTimeString()}] ${msg}`; logDiv.appendChild(line); logDiv.scrollTop = logDiv.scrollHeight; }
+    function showToast(msg, d=1500) { const t = document.getElementById('toastMsg'); t.innerText = msg; t.style.opacity='1'; setTimeout(()=>t.style.opacity='0', d); }
+
+    function renderDeviceInfo() { const info = deviceInfoMap[currentDevice.name] || deviceInfoMap["Generic MassStorageClass"]; const grid = document.getElementById('deviceInfoGrid'); grid.innerHTML = Object.entries(info).map(([k,v]) => `<div class="info-item"><span class="info-label">${k}:</span><span class="info-value">${v}</span></div>`).join(''); addLog(`已加载设备信息: ${currentDevice.name}`); }
+
+    const partitions = [{idx:0,name:"gpt",startLBA:"0x0",endLBA:"0x7FFF",offset:"0x0",size:"16.00 MB"},{idx:1,name:"env",startLBA:"0x8000",endLBA:"0xFFFF",offset:"0x1000000",size:"16.00 MB"},{idx:2,name:"panic",startLBA:"0x10000",endLBA:"0x17FFF",offset:"0x2000000",size:"16.00 MB"},{idx:3,name:"cali",startLBA:"0x18000",endLBA:"0x1FFFF",offset:"0x3000000",size:"16.00 MB"},{idx:4,name:"cali_raw1",startLBA:"0x20000",endLBA:"0x20FFF",offset:"0x4000000",size:"2.00 MB"},{idx:5,name:"factory_raw",startLBA:"0x21000",endLBA:"0x21FFF",offset:"0x4200000",size:"2.00 MB"},{idx:6,name:"factory",startLBA:"0x22000",endLBA:"0x29FFF",offset:"0x4400000",size:"16.00 MB"},{idx:7,name:"scp",startLBA:"0x2A000",endLBA:"0x2AFFF",offset:"0x5400000",size:"2.00 MB"}];
+    function renderPartitionTable() { const tbody = document.getElementById('partitionTbody'); tbody.innerHTML = ''; partitions.forEach((p,i) => { tbody.insertAdjacentHTML('beforeend', `<tr><td class="checkbox-col"><input type="checkbox" class="part-checkbox" data-part="${p.name}"></td><td>${i}</td><td>${p.name}</td><td>${p.startLBA}</td><td>${p.endLBA}</td><td>${p.offset}</td><td>${p.size}</td><td class="status-badge">未读出</td><td>-</td><td class="status-badge">未写入</td></tr>`); }); document.getElementById('selectAllCheckbox').onclick = (e) => document.querySelectorAll('.part-checkbox').forEach(cb => cb.checked = e.target.checked); }
+    let simInterval; function startProgress(area) { if(simInterval) clearInterval(simInterval); let pct=0; const fill=area==='p'?document.getElementById('taskProgressFill'):document.getElementById('hddProgressFill'); const pSpan=area==='p'?document.getElementById('progressPercent'):document.getElementById('hddProgressPercent'); const spdSpan=area==='p'?document.getElementById('speedValue'):document.getElementById('hddSpeed'); const etaSpan=area==='p'?document.getElementById('etaValue'):document.getElementById('hddEta'); const phaseSpan=area==='p'?document.getElementById('phaseText'):null; if(phaseSpan) phaseSpan.innerText='执行中'; simInterval = setInterval(() => { pct+=10; if(pct>=100){ clearInterval(simInterval); fill.style.width='100%'; pSpan.innerText='100'; if(phaseSpan) phaseSpan.innerText='完成'; addLog("任务执行完成。"); return; } fill.style.width=pct+'%'; pSpan.innerText=pct; spdSpan.innerText=Math.floor(Math.random()*500+200); etaSpan.innerText=(Math.random()*2).toFixed(1)+'s'; },200); }
+    function resetProgress() { if(simInterval) clearInterval(simInterval); document.getElementById('taskProgressFill').style.width='0%'; document.getElementById('progressPercent').innerText='0'; if(document.getElementById('phaseText')) document.getElementById('phaseText').innerText='空闲'; document.getElementById('speedValue').innerText='0'; document.getElementById('etaValue').innerText='--'; if(document.getElementById('hddProgressFill')){ document.getElementById('hddProgressFill').style.width='0%'; document.getElementById('hddProgressPercent').innerText='0'; document.getElementById('hddSpeed').innerText='0'; document.getElementById('hddEta').innerText='--'; } }
+
+    function switchAction(action) {
+        activeAction = action; const devicePanel = document.getElementById('deviceInfoPanel'); const partitionPanel = document.getElementById('partitionPanel'); const harddiskPanel = document.getElementById('harddiskPanel'); const webContainer = document.getElementById('webappContainer'); [devicePanel, partitionPanel, harddiskPanel, webContainer].forEach(p=>p.style.display='none');
+        if(action === 'deviceInfo') { devicePanel.style.display='block'; document.getElementById('currentActionTitle').innerText='读取设备信息'; renderDeviceInfo(); }
+        else if(action === 'partition') { partitionPanel.style.display='block'; document.getElementById('currentActionTitle').innerText='分区操作'; renderPartitionTable(); resetProgress(); }
+        else if(action === 'harddisk') { harddiskPanel.style.display='block'; document.getElementById('currentActionTitle').innerText='硬盘读写'; resetProgress(); }
+        document.querySelectorAll('.action-btn').forEach(btn=>btn.classList.remove('active-action')); document.querySelector(`.action-btn[data-action="${action}"]`).classList.add('active-action');
+        // 隐藏浏览器控件高亮? 不需要，但仅在网页应用模式时启用
+        const btns = document.querySelectorAll('.browser-btn'); btns.forEach(btn=>btn.classList.add('disabled'));
+    }
+
+    // 网页应用打开 (iframe 方式)
+    function openWebApp(appName, appContent) {
+        if(!authActive) { showToast("请先登录授权",1500); document.getElementById('loginModal').classList.add('active'); return; }
+        document.getElementById('deviceInfoPanel').style.display='none'; document.getElementById('partitionPanel').style.display='none'; document.getElementById('harddiskPanel').style.display='none';
+        const webContainer = document.getElementById('webappContainer'); webContainer.style.display='block';
+        const iframe = document.getElementById('webappIframe');
+        // 模拟不同应用的简单页面内容 (也可加载外部，为了演示生成动态内容)
+        let htmlContent = `<html><head><style>body{font-family:sans;padding:20px;background:#f9fafc;}</style></head><body><h2>${appName}</h2><p>桥接模式演示。可通过底部日志查看桥接调用。</p><button onclick="window.parent.postMessage({type:'bridgeLog',msg:'从应用调用桥接'}, '*')">桥接示例</button><p>当前设备: ${currentDevice.name}</p></body></html>`;
+        if(appName === 'CameraProSN') htmlContent = `<html><head><style>body{font-family:sans;padding:20px;}</style></head><body><h3>📷 CameraProSN 专业校准</h3><button onclick="window.parent.postMessage({type:'bridgeLog',msg:'读取校准分区'}, '*')">读取参数</button><button onclick="window.parent.postMessage({type:'bridgeLog',msg:'写入校准数据'}, '*')">写入参数</button></body></html>`;
+        const blob = new Blob([htmlContent], {type: 'text/html'}); const url = URL.createObjectURL(blob); iframe.src = url; currentWebAppName = appName;
+        document.getElementById('currentActionTitle').innerHTML = `网页应用: ${appName} (桥接模式) | 当前设备: ${currentDevice.name}`;
+        // 启用浏览器控件
+        document.querySelectorAll('.browser-btn').forEach(btn=>btn.classList.remove('disabled'));
+        addLog(`已打开桥接应用: ${appName} (iframe模式，支持浏览器控件)`);
+        // 清理 blob URL 避免内存 (简单演示)
+        iframe.onload = () => { URL.revokeObjectURL(url); };
+    }
+
+    // 浏览器控件实现
+    const iframeEl = document.getElementById('webappIframe');
+    function refreshIframe() { if(iframeEl.src) iframeEl.contentWindow.location.reload(); addLog("刷新网页应用"); }
+    function goBackIframe() { if(iframeEl.contentWindow.history.length>1) iframeEl.contentWindow.history.back(); else addLog("无历史后退"); }
+    function goForwardIframe() { iframeEl.contentWindow.history.forward(); }
+    function downloadIframe() { addLog("触发下载: 当前页面资源 (模拟下载)"); showToast("演示: 下载功能将调用主程序接口"); }
+
+    // 监听来自iframe的桥接消息
+    window.addEventListener('message', (e) => { if(e.data && e.data.type === 'bridgeLog') { addLog(`[桥接] ${e.data.msg}`); } });
+
+    // 设备点击
+    function bindDeviceClick() { document.querySelectorAll('.device-item').forEach(dev=>{ dev.addEventListener('click',()=>{ document.querySelectorAll('.device-item').forEach(d=>d.classList.remove('active-device')); dev.classList.add('active-device'); const devName = dev.querySelector('.device-name').childNodes[0]?.nodeValue?.trim() || dev.getAttribute('data-device-name'); const devPath = dev.getAttribute('data-device-path'); currentDevice = { name: devName, path: devPath, size: dev.querySelector('.device-detail')?.innerText||'' }; document.getElementById('currentDeviceName').innerText = devName; document.getElementById('floatDeviceName').innerText = devName; addLog(`已连接设备: ${devName}`); if(activeAction==='deviceInfo') renderDeviceInfo(); if(activeAction==='partition') renderPartitionTable(); }); }); }
+
+    // 邮箱登录
+    document.getElementById('sendCodeBtn').onclick = () => { const email = document.getElementById('loginEmail').value; if(email.includes('@')) showToast(`验证码已发送至 ${email}`); else showToast("请输入有效邮箱"); };
+    document.getElementById('doLoginBtn').onclick = () => { const code = document.getElementById('verifCode').value; if(code.length>0) { authActive=true; currentUser=document.getElementById('loginEmail').value||"user"; document.getElementById('authStatusText').innerText=`${currentUser} (已授权)`; document.getElementById('authInfoPanel').innerHTML=`✅ 已登录: ${currentUser}<br>授权状态: active`; addLog(`用户 ${currentUser} 邮箱登录成功。`); document.getElementById('loginModal').classList.remove('active'); } else showToast("验证码错误"); };
+    document.getElementById('queryAuthBtn').onclick = () => { if(authActive) document.getElementById('authInfoPanel').innerHTML=`已登录: ${currentUser} 授权有效`; else document.getElementById('authInfoPanel').innerHTML=`未登录，请登录`; };
+    document.getElementById('closeLoginModal').onclick = () => document.getElementById('loginModal').classList.remove('active');
+    document.getElementById('authBadgeBtn').onclick = () => document.getElementById('loginModal').classList.add('active');
+
+    // 按钮绑定
+    document.getElementById('analyzeGptBtn')?.addEventListener('click',()=>{ addLog("正在分析GPT分区表..."); startProgress('p'); setTimeout(()=>addLog("分析完成：共23个分区。"),800); });
+    document.getElementById('batchExportBtn')?.addEventListener('click',()=>startProgress('p'));
+    document.getElementById('readHddBtn')?.addEventListener('click',()=>startProgress('h'));
+    document.getElementById('writeHddBtn')?.addEventListener('click',()=>startProgress('h'));
+    document.getElementById('abortTaskBtn')?.addEventListener('click',()=>{ resetProgress(); addLog("用户中止任务"); });
+    document.getElementById('refreshDeviceInfoBtn')?.addEventListener('click',()=>renderDeviceInfo());
+    document.getElementById('scanDevicesBtn')?.addEventListener('click',()=>addLog("重新扫描磁盘：发现4个存储设备"));
+    document.getElementById('addAppMockBtn')?.addEventListener('click',()=>{ const newApp = document.createElement('div'); newApp.className='app-item'; newApp.setAttribute('data-app-name','温湿度校准'); newApp.innerHTML='<i class="fas fa-temperature-low"></i> 温湿度校准'; newApp.addEventListener('click',()=>openWebApp('温湿度校准')); document.getElementById('appListArea').appendChild(newApp); addLog("已添加新桥接应用: 温湿度校准"); });
+    document.querySelectorAll('.app-item').forEach(app=>{ app.addEventListener('click',()=>openWebApp(app.getAttribute('data-app-name'))); });
+    document.querySelectorAll('.action-btn').forEach(btn=>{ btn.addEventListener('click',()=>switchAction(btn.getAttribute('data-action'))); });
+    document.getElementById('browserBackBtn').onclick = goBackIframe; document.getElementById('browserForwardBtn').onclick = goForwardIframe;
+    document.getElementById('browserReloadBtn').onclick = refreshIframe; document.getElementById('browserDownloadBtn').onclick = downloadIframe;
+    document.getElementById('menuSettings').onclick = () => showToast("设置菜单 (模拟)");
+    document.getElementById('menuTools').onclick = () => showToast("工具菜单 (模拟)");
+    document.getElementById('menuHelp').onclick = () => showToast("帮助文档 (模拟)");
+
+    // 初始化
+    bindDeviceClick(); switchAction('deviceInfo'); renderDeviceInfo(); addLog("界面优化完成，顶部浏览器控件已集成，悬浮菜单显示文字提示。");
+</script>
+</body>
+</html>

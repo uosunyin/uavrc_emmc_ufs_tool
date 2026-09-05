@@ -1,0 +1,44 @@
+# Intel macOS 11–12 Legacy DMG. Does not cross-compile; runner must be x86_64.
+# GitHub-hosted macos-14 is Apple Silicon — use a self-hosted Intel Mac.
+# Formal release still requires Developer ID, notarization, staple, and Big Sur acceptance.
+name: macos-intel-legacy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build macos11 x86_64 DMG
+    runs-on: ${{ vars.UAVRC_MACOS11_RUNNER || 'macos-13' }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Require Intel host
+        run: |
+          uname -m
+          test "$(uname -m)" = "x86_64"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Build Legacy DMG (ad-hoc unless secrets present)
+        env:
+          PYTHON: python3
+          UAVRC_CODESIGN_IDENTITY: ${{ secrets.UAVRC_CODESIGN_IDENTITY }}
+          UAVRC_NOTARY_PROFILE: ${{ secrets.UAVRC_NOTARY_PROFILE }}
+          UAVRC_NOTARIZE: ${{ secrets.UAVRC_NOTARIZE }}
+        run: ./build_macos_legacy.sh
+
+      - name: Mach-O minos check
+        run: python3 tools/check_macos11_legacy.py --app "$(ls -d dist/macos11/v*/UAVRC\ EMMC\ UFS\ Tool.app | tail -n 1)"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos11-x86_64-dmg
+          path: dist/macos11/v*/UAVRC_EMMC_UFS_Tool_v*_macos11_x86_64.dmg
+          if-no-files-found: error

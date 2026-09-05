@@ -1,0 +1,6 @@
+{
+  "entries": [
+    {"host": "nuodot.com", "path_prefix": "/camerasn_pro", "require_https": true},
+    {"host": "www.nuodot.com", "path_prefix": "/camerasn_pro", "require_https": true}
+  ]
+}

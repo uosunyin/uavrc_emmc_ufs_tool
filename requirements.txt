@@ -1,0 +1,8 @@
+pefile
+dissect.extfs
+PySide6-Essentials==6.11.1
+PySide6-Addons==6.11.1
+shiboken6==6.11.1
+certifi>=2024.0.0
+truststore>=0.9.0
+

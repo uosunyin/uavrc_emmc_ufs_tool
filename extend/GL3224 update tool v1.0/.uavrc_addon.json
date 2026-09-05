@@ -1,0 +1,21 @@
+{
+  "id": "gl3224_upgrade",
+  "name": "EMMC U3 PLUS",
+  "version": "1.0",
+  "kind": "desktop_addon",
+  "exe": "FWUpgradeTool.exe",
+  "required_paths": [
+    "FWUpgradeTool.exe",
+    "ustor.dll",
+    "Config/UpgradeTool.dno",
+    "Config/config.ini",
+    "Config/1209.bin",
+    "Config/1536.bin",
+    "Config/1539.bin"
+  ],
+  "hardware": {
+    "usb_vid": "05E3",
+    "notes": "Genesys GL3224 reader firmware upgrade via vendor tool + optional ustor.dll bridge"
+  },
+  "notes": "Product name EMMC U3 PLUS. Bundled in desktop build by default; admin can publish newer zip via /addons for in-app update."
+}

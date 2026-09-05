@@ -1,0 +1,43 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+
+.Python
+.venv/
+venv/
+venv-macos11/
+env/
+
+build/
+# dist/ 默认忽略；macOS 分支例外跟踪 DMG（见 docs/MAC_CLIENT.md §6.1）
+dist/*
+!dist/UAVRC_EMMC_UFS_Tool_v*_macos_*.dmg
+!dist/macos11/
+dist/macos11/*
+!dist/macos11/v*/
+dist/macos11/v*/*
+!dist/macos11/v*/*.dmg
+*.spec
+!packaging/*.spec
+
+.cache/*
+!.cache/.gitkeep
+
+workspace/partition_io/*
+workspace/memory_io/*
+workspace/backups/*
+!workspace/**/.gitkeep
+
+.DS_Store
+# 云主机私钥（切勿提交仓库）
+backend/aliyun/*.pem
+# 支付宝密钥/AES 等本地保管材料（切勿提交）
+backend/alipay/
+# 部署环境变量（含数据库密码等）
+backend/deploy/.env
+backend/deploy/.env.staging
+
+Thumbs.db

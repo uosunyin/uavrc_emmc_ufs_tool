@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "note": "No built-in preinstalled apps. Sync store then install; user installs live in config/web_apps_user.json.",
+  "apps": []
+}

@@ -1,0 +1,23 @@
+# 设计系统规则
+
+## 颜色系统
+- 主色调: #2563EB (blue-600)
+- 辅助色: #7C3AED (purple-600) — Web 辅助；桌面端勿用紫渐变
+- 背景色: #F9FAFB (gray-50) / 桌面画布 #F5F6F8
+- 桌面侧栏: #ECEEF2；卡片: #FFFFFF；边框: #E5E7EB
+- 文字主色: #111827 (gray-900)；次文字: #6B7280
+- 成功: #16A34A；危险: #DC2626
+- 桌面主题: app/ui/theme.py + app/ui/app.qss
+
+## 字体系统
+- 默认字体: 'Inter', sans-serif
+- 标题: font-bold, tracking-tight
+- 正文: font-normal, leading-relaxed
+
+## 间距系统 (基于8px网格)
+- xs: 4px, sm: 8px, md: 16px, lg: 24px, xl: 32px
+- 桌面圆角: 控件 8–12px，pill 按钮 14–16px
+
+## 组件命名规范
+- 页面组件: PascalCase (如 UserProfile.tsx)
+- 工具函数: camelCase (如 formatDate.ts)

@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "updated_at": "2026-08-12T00:38:47.026381+00:00",
+  "history": {
+    "camerasn_pro_v3": [
+      {
+        "version": "1.2.0",
+        "entry_url": "https://nuodot.com/camerasn_pro_v2/",
+        "download_url": "https://nuodot.com/camerasn_pro_v2/",
+        "sha256": "",
+        "title": "CameraSN-PRO-V3",
+        "saved_at": "2026-08-12T00:38:47.026354+00:00"
+      }
+    ]
+  }
+}

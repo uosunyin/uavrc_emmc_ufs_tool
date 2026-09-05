@@ -1,0 +1,16 @@
+﻿{
+  "id": "mipi_tester_plus",
+  "name": "MiPiTester Plus",
+  "version": "stub",
+  "kind": "desktop_addon",
+  "exe": "MiPiTester Plus.exe",
+  "stub": true,
+  "required_paths": ["MiPiTester Plus.exe"],
+  "hardware": {
+    "usb_vid": "04B4",
+    "usb_pid": ["9136", "00F3"],
+    "driver_inf": "MIPIPlus-drive/MIPIPlus.Inf",
+    "driver_service": "CYUSB3"
+  },
+  "notes": "Detection stub only; download full package via GET /addons/manifest."
+}
