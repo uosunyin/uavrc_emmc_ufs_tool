@@ -18,7 +18,7 @@
 
 分发：Developer ID 签名 + 公证的 **DMG**，拖入 `/Applications`。不上 Mac App Store。
 
-不在本机交叉编译：Intel 机只出 x86_64；arm64 须在 Apple Silicon 或 CI（`macos-14`）上构建。
+不在本机交叉编译：Intel 机只出 x86_64；arm64 须在 Apple Silicon 或 CI（Apple Silicon runner，默认 `macos-15`）上构建。
 
 ## 2. 与 Windows 功能对照
 
@@ -88,7 +88,7 @@ python app/main.py
 | 构建机 | 产物 |
 |--------|------|
 | Intel Mac | `dist/UAVRC_EMMC_UFS_Tool_v{ver}_macos_x86_64.dmg` |
-| Apple Silicon / GHA `macos-14` | `dist/UAVRC_EMMC_UFS_Tool_v{ver}_macos_arm64.dmg` |
+| Apple Silicon / GHA Apple Silicon runner | `dist/UAVRC_EMMC_UFS_Tool_v{ver}_macos_arm64.dmg` |
 
 ```bash
 ./build_macos.sh

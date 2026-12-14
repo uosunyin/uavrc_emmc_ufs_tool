@@ -1,4 +1,5 @@
-# Apple Silicon arm64 DMG. Does not cross-compile; runner must be macos-14 (arm64).
+# Apple Silicon arm64 DMG. Does not cross-compile; runner must be an Apple Silicon image.
+# Override with the repo variable UAVRC_MACOS_ARM64_RUNNER when GitHub retires a label.
 # Intel DMG is built on an Intel Mac via ./build_macos.sh.
 # Operator guide: docs/GITHUB_MACOS_ARM64.md
 name: macos-arm64
@@ -20,7 +21,7 @@ on:
 jobs:
   build:
     name: Build arm64 DMG
-    runs-on: macos-14
+    runs-on: ${{ vars.UAVRC_MACOS_ARM64_RUNNER || 'macos-15' }}
     timeout-minutes: 90
     steps:
       - name: Checkout

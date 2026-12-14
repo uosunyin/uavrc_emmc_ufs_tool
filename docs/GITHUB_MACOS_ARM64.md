@@ -1,6 +1,6 @@
 # GitHub 远程打包（macOS arm64）
 
-Intel 开发机**不能**交叉编译原生 Apple Silicon 包。本仓库用 **GitHub Actions `macos-14`（arm64）** 打 `*_macos_arm64.dmg`，再取回入库到阿里云 `origin/macos`。
+Intel 开发机**不能**交叉编译原生 Apple Silicon 包。本仓库用 **GitHub Actions Apple Silicon runner（默认 `macos-15`，可用仓库变量 `UAVRC_MACOS_ARM64_RUNNER` 覆盖）** 打 `*_macos_arm64.dmg`，再取回入库到阿里云 `origin/macos`。
 
 macOS 产品范围、helper、公证仍以 [`MAC_CLIENT.md`](MAC_CLIENT.md) 为准。本文只覆盖：**双远端、精简导出、CI、取回 artifact、LFS 入库、踩坑**。
 
@@ -72,7 +72,7 @@ flowchart LR
   intel[Intel 工作树 macos]
   origin[origin/macos Codeup]
   mirror[github macos 精简镜像]
-  gha[Actions macos-14]
+  gha[Actions Apple Silicon]
   art[Artifact macos-arm64-dmg]
   dist[本机 dist/]
   intel -->|git push origin| origin
@@ -117,7 +117,7 @@ git push origin macos        # 此处 origin 是 GitHub 镜像
 Workflow：[`.github/workflows/macos-arm64.yml`](../.github/workflows/macos-arm64.yml)
 
 - 触发：`push`（`app/**`、`packaging/**`、`build_macos.sh`、`tools/gpt_tool.py`、`tools/check_macos_helper_bundle.py`、workflow 本身）或 **Actions → macos-arm64 → Run workflow**
-- Runner：`macos-14`，步骤里 `test "$(uname -m)" = "arm64"`
+- Runner：Apple Silicon 镜像（默认 `macos-15`；GitHub 下线某标签时用仓库变量 `UAVRC_MACOS_ARM64_RUNNER` 覆盖，勿改代码），步骤里 `test "$(uname -m)" = "arm64"`
 - 构建：`./build_macos.sh`（无 Secrets 时 **ad-hoc**）
 - 冒烟：`python3 tools/check_macos_helper_bundle.py --app "dist/UAVRC EMMC UFS Tool.app"`
 - 产物：Artifact 名 **`macos-arm64-dmg`**，内容为 `dist/*.dmg`
