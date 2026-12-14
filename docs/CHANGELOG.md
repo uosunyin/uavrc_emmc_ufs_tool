@@ -2,6 +2,28 @@
 
 ## 未发布
 
+### 桌面 — 吸收主线 v1.2.27 功能（好友 / 消息 / 通知 / SSE / GPT 探测）
+- 按 [`MAC_CLIENT.md`](MAC_CLIENT.md) §10 白名单逐文件摘补丁，**未**整包 `merge origin/main`：主线 `3eb7d2c` 的好友页、消息页、聊天组件、通知、SSE 客户端、`msg_api`、`gpt_probe`、`worker`、文件图谱与主题样式进入 `macos`。
+- 手工三方合并保持 Mac 专属接线：`UAVRC_DISK_HELPER` 早退（在 Qt 初始化前）、`ui.busy_cursor` 闸门、`macos_webengine` 环境准备、`stable-legacy` 通道、DMG 拖拽安装指引、工作区根目录迁移。
+- **回归修复**：`_exec_cmd_with_progress` 在 darwin 上把所有命令都送进 gpt_tool 内联路径，导致非 gpt 命令退出码与输出丢失；改为仅 `gpt_tool.py` 调用走内联（`_is_gpt_tool_cmd`）。
+- **启动修复**：`main()` 调用 `attach_bubble_filter` 但未导入，冻结包启动即 `NameError`；补导入。同时给 `ui/friends_page.py` 补 `import os`（发送文件路径会 `NameError`）。
+- `packaging/uavrc_desktop_macos.spec` 的 `hiddenimports` 加入 `ui.*` 新页面、`gpt_probe`、`worker`；`assets/sounds/` 提示音入库。
+- 校验：`compileall`（3.12 与 3.11）、`smoke_main_window`、`verify_task_queue`、`verify_notify_alerts`、`verify_sse_auth`、`verify_friends_share`、`verify_session_expiry`、`verify_hex_search_meter`、`verify_hex_aligned_read`、`verify_action_bar_i18n` 通过；`verify_hex_layout` / `verify_hex_results` / `verify_nav_icons` 在主线同一提交上也失败（脚本自身问题，非本轮回归）。
+- **分发（Git 产物，ad-hoc 内部测试，未公证）**：
+  - `dist/UAVRC_EMMC_UFS_Tool_v1.2.27_macos_x86_64.dmg`（228 MB）SHA-256 `36962573a34c91c842b0d127c7dc5d5d43274146636a5564bcfe790850603c04`
+  - `dist/macos11/v1.2.27/UAVRC_EMMC_UFS_Tool_v1.2.27_macos11_x86_64.dmg`（189 MB）SHA-256 `66fc4f7f7a71ae1ef11728726a971037e5653d509b1c6c1c6afd9612a40d45f5`
+  - arm64（GitHub Actions）另行附上。
+
+### 桌面 — macOS 15 分析 GPT 报 Operation not permitted
+- 1.2.26 在 Sequoia 上点「分析」不再闪退，但 helper 已是 root 仍 `PermissionError: [Errno 1] Operation not permitted: '/dev/rdiskN'`。本机读卡器 `disk2s23` 以 **FSKit** 挂在 `/Volumes/Untitled`。
+- POSIX Errno 13 走管理员 helper；**Errno 1** 是卷仍挂载时整盘 rdisk 被拒（不是缺密码）。helper 在 `gpt_tool` 前 `diskutil unmountDisk`（失败再 force）；`gpt_tool` 再试 `/dev/diskN`，必要时 `authopen`。
+- 仍失败时提示推出卷或授予「完全磁盘访问」后重开应用。见 [`MAC_CLIENT.md`](MAC_CLIENT.md) §4 / §8。RC-2026-11-20-02。版本 **1.2.27**。
+
+### 桌面 — macOS 15 点按钮闪退（WaitCursor）
+- 诊断报告 `UAVRC EMMC UFS Tool-2026-11-20-212819.ips`（另两份同时段同类）：`QPushButton` 松开 → `QApplication.setOverrideCursor(WaitCursor)` → `QImage::toCGImage` → `CGImageCreate` / `verify_image_parameters` **SIGSEGV**。
+- 根因：Qt 自带等待光标位图在 **macOS 15 Sequoia** 上颜色空间/参数被 CoreGraphics 拒绝。分区分析、镜像分析、云上传、U3 探测等点按钮即退。
+- 启动后安装 `ui.busy_cursor` 闸门：darwin 上把 Wait/Busy 换成系统 `ArrowCursor`（NSCursor）。自绘 pixmap 同样会走 `CGImageCreate` 并崩溃。分析期间按钮仍会禁用。见 [`MAC_CLIENT.md`](MAC_CLIENT.md) §8。RC-2026-11-20-01。
+
 ### 工程 — GitHub 镜像清史（桌面精简树）
 - GitHub `uosunyin/uavrc_emmc_ufs_tool` 以孤儿提交覆盖 `macos` 历史；树中不含 `backend/`、`dash/`、`landingpage/` 及大文件。阿里云 `origin` 不改写。日常仍 `export_github_macos.sh` clone + rsync，禁止整仓 push。见 [`GITHUB_MACOS_ARM64.md`](GITHUB_MACOS_ARM64.md)。
 

@@ -7,6 +7,41 @@
 
 ---
 
+## RC-2026-11-20-02 — macOS 15 GPT 分析 Errno 1（挂载卷 / FSKit）
+
+| 项 | 内容 |
+|----|------|
+| 状态 | `done` |
+| 范围 | Sequoia 上特权 helper 已 root，分析外置读卡器仍 `open(/dev/rdiskN)` → `Errno 1 Operation not permitted` |
+| 非目标 | LaunchDaemon / SMJobBless；把 FDA 当充分条件；改 Windows |
+| 验收 | 读卡器分区在访达挂载时点「分析 GPT」能列出分区；helper 日志/进度含 unmount；不再把 traceback 当唯一提示 |
+| 主要落地 | [`MAC_CLIENT.md`](MAC_CLIENT.md) §4 / §8、`macos_helper_main._unmount_disk`、`tools/gpt_tool.py` `open_raw_device` |
+
+### 明细
+
+- 与 Errno 13（非 root、不在 operator 组）不同：本机 helper pid 为 uid 0，用户进程才是 13。
+- Sequoia 将 exFAT 等经 FSKit 挂上后，整盘 rdisk 对同进程也 EPERM。分析前卸载整盘；写路径原已卸载。
+- FDA 仍不能替代 POSIX；Errno 1 在卸载后仍出现才引导完全磁盘访问。
+
+---
+
+## RC-2026-11-20-01 — macOS 15 WaitCursor 点按钮 SIGSEGV
+
+| 项 | 内容 |
+|----|------|
+| 状态 | `done` |
+| 范围 | macOS 15 Sequoia 上点击会 `setOverrideCursor(WaitCursor)` 的按钮（分区分析 / 镜像分析 / 云上传 / U3 探测）整窗 SIGSEGV |
+| 非目标 | 改分析/上传业务；升级 PySide 大版本；Windows 光标 |
+| 验收 | Sequoia 上点「分析 GPT」不退；诊断栈不再出现 `QImage::toCGImage` / `CGImageCreate` |
+| 主要落地 | [`MAC_CLIENT.md`](MAC_CLIENT.md) §8、`app/ui/busy_cursor.py`、`app/main.py` `main()` 安装闸门 |
+
+### 明细
+
+- 诊断 `UAVRC EMMC UFS Tool-2026-11-20-212819.ips`：`QPushButton` 松开 → Qt 库存 WaitCursor pixmap → CoreGraphics `verify_image_parameters`。
+- darwin 把 Wait/Busy 换成系统 ArrowCursor；自绘 pixmap 同样会 `CGImageCreate` 崩溃。
+
+---
+
 ## RC-2026-09-03-01 — macOS 打包 WebEngine 布局（商店/图谱闪退）
 
 | 项 | 内容 |

@@ -17,6 +17,7 @@ import hashlib
 import shutil
 from itertools import zip_longest
 import subprocess
+import sys
 import traceback
 import html
 import importlib.util
@@ -28,8 +29,13 @@ from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 import time
+import weakref
 
 from PySide6 import QtCore, QtGui, QtWidgets
+try:
+    from PySide6 import QtNetwork
+except ImportError:  # pragma: no cover - QtNetwork ships with PySide6 essentials
+    QtNetwork = None  # type: ignore[assignment]
 try:
     from PySide6.QtSvg import QSvgRenderer
 except ImportError:
@@ -39,14 +45,23 @@ from dissect.extfs.extfs import ExtFS
 from http_ssl import ssl_diag_snapshot, urlopen_verified
 import desktop_addons as desktop_addons_client
 import desktop_updater
+import gpt_probe
 import platform_paths
 from disk_backend import (
     DiskInfo,
+    disconnect_disk as _disconnect_disk_backend,
     disk_device_path as _disk_backend_path,
     disk_display_label as _disk_display_label,
+    hide_all_drive_letters as _hide_all_drive_letters,
+    hide_drive_letters as _hide_drive_letters,
+    is_admin as _disk_backend_is_admin,
+    list_partition_letters as _list_partition_letters,
+    partition_counts as _partition_counts,
     prepare_for_write as _disk_prepare_for_write,
+    preferred_burner_disk_index as _preferred_burner_disk_index,
     preferred_scanned_disk_index as _preferred_scanned_disk_index,
     probe_disk_online as _probe_disk_online_backend,
+    restore_drive_letters as _restore_drive_letters,
     scan_disks as _scan_disks_backend,
 )
 from disk_backend.common import (
@@ -64,11 +79,18 @@ from ui.icons import (
     nav_toggle_icon,
     platform_os_icon,
     success_check_icon,
+    task_stop_icon,
+    trash_icon,
 )
 from ui.boot import BootPipeline
+from ui.notify import (
+    SETTING_FLASH as SETTING_NOTIFY_FLASH,
+    SETTING_SOUND as SETTING_NOTIFY_SOUND,
+    Notifier,
+)
 from ui.splash import SplashWindow
 from ui.theme import apply_app_theme
-from ui.tooltips import apply_tip, attach_bubble_filter, install_tooltip_style, reapply_bound_tip, tip_text
+from ui.tooltips import attach_bubble_filter, apply_tip, install_tooltip_style, reapply_bound_tip, tip_text
 # Deferred import: web_platform / file_graph.page pull QtWebEngine (heavy cold start).
 WEBENGINE_AVAILABLE = False
 from file_graph.store import LINK_BACKUP, LINK_EXTRACTED, FileGraphStore
@@ -120,9 +142,17 @@ APP_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "uavrc_logo.png")
 MIPI_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "mipi_tester.ico")
 EMMC_U3_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "emmc_u3_plus.png")
 APP_NAME = "UAVRC EMMC UFS Tool"
-APP_VERSION = "1.2.25"
+APP_VERSION = "1.2.27"
 # Must match installer.iss AppMutex (no Global\ prefix). Kept for Setup CloseApplications / AppMutex.
 APP_MUTEX_NAME = "UAVRC_EMMC_UFS_Tool"
+# Windows 单实例的本地套接字名：第二个实例把 uavrc:// 深链转发给常驻实例后退出。
+SINGLE_INSTANCE_KEY = "UAVRC_EMMC_UFS_Tool_single_instance"
+# 单实例通道上的行协议（每条消息以换行结尾）。无参启动也必须发点东西，
+# 否则常驻实例收到空串无从分发，用户再点图标看起来就是「软件打不开」。
+SHOW_SENTINEL = "uavrc://show"
+PING_SENTINEL = "uavrc://ping"
+PONG_PREFIX = "uavrc://pong"
+IPC_MSG_SEP = "\n"
 _APP_MUTEX_HANDLE: Optional[int] = None
 APP_ORG = "物熵联盟 / UAVRC"
 
@@ -165,6 +195,8 @@ class _RoundedPill(QtWidgets.QLabel):
 # 正式构建勿设置；内测/CI 可设 UAVRC_BACKEND_API_BASE=https://staging.uavrc.uosun.cn/api
 _PRODUCTION_BACKEND_BASE = "https://uavrc.uosun.cn/api"
 BACKEND_DEFAULT_BASE = os.environ.get("UAVRC_BACKEND_API_BASE", "").strip() or _PRODUCTION_BACKEND_BASE
+if os.environ.get("UAVRC_BACKEND_API_BASE"):
+    print(f"[startup] backend = {BACKEND_DEFAULT_BASE} (from UAVRC_BACKEND_API_BASE)", flush=True)
 # 联网版策略默认值（与 GET /config/client 字段一致；拉取失败时使用）
 CLIENT_SESSION_POLL_DEFAULT_SEC = 900
 CLIENT_OFFLINE_GRACE_DEFAULT_SEC = 3 * 24 * 3600
@@ -173,6 +205,9 @@ CLIENT_OFFLINE_GRACE_DEFAULT_SEC = 3 * 24 * 3600
 LEGAL_VERSION_FALLBACK = "2026-08-10"
 LEGAL_USER_AGREEMENT_URL_FALLBACK = "https://tool.uavrc.uosun.cn/pages/user-agreement.html"
 LEGAL_PRIVACY_POLICY_URL_FALLBACK = "https://tool.uavrc.uosun.cn/pages/privacy-policy.html"
+# 官方商城：产品本身也是销售入口，所以在「工具」菜单与读取设备页露出。
+SHOP_HOME_URL = "https://shop.uavrc.uosun.cn"
+SHOP_EMMC_U3_PLUS_URL = "https://shop.uavrc.uosun.cn/products/emmc-isp-u3-plus"
 USER_DATA_DIR, WORKSPACE_DIR, CACHE_DIR = platform_paths.resolve_runtime_dirs(
     ROOT_DIR, frozen=bool(getattr(sys, "frozen", False))
 )
@@ -226,10 +261,7 @@ def _delete_copied_workspace_entries(source_root: str, result: Dict[str, Any]) -
     removed = 0
     for rel in result.get("copied") or []:
         path = os.path.abspath(os.path.join(source, str(rel)))
-        try:
-            if os.path.commonpath([source, path]) != source:
-                continue
-        except ValueError:
+        if os.path.commonpath([source, path]) != source:
             continue
         try:
             if os.path.isfile(path) or os.path.islink(path):
@@ -244,10 +276,7 @@ def _delete_copied_workspace_entries(source_root: str, result: Dict[str, Any]) -
     )
     for rel in dirs:
         path = os.path.abspath(os.path.join(source, rel))
-        try:
-            if os.path.commonpath([source, path]) != source:
-                continue
-        except ValueError:
+        if os.path.commonpath([source, path]) != source:
             continue
         try:
             os.rmdir(path)
@@ -258,6 +287,7 @@ def _delete_copied_workspace_entries(source_root: str, result: Dict[str, Any]) -
     except OSError:
         pass
     return removed
+
 
 # 授权功能位：桌面端「镜像提取」页（与 backend/docs/API_CONTRACT.md §7.2 一致）
 LICENSE_FEATURE_IMAGE_PARTITION_READ = "image_partition_read"
@@ -640,6 +670,20 @@ QLabel#EmmcU3TitleLabel {
     font-size: 15px;
     font-weight: 700;
 }
+QPushButton#EmmcU3ShopButton {
+    background: #EFF6FF;
+    color: #2563EB;
+    border: 1px solid #BFDBFE;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#EmmcU3ShopButton:hover {
+    background: #DBEAFE;
+    border-color: #93C5FD;
+}
+QPushButton#EmmcU3ShopButton:pressed { background: #BFDBFE; }
 QTabWidget#EmmcU3Tabs::pane {
     border: 1px solid #E5E7EB;
     border-radius: 8px;
@@ -947,6 +991,14 @@ class _LineWriter(io.TextIOBase):
             self._buf = ""
 
 
+def _is_gpt_tool_cmd(cmd: List[str]) -> bool:
+    """True when ``cmd`` invokes gpt_tool.py (inline-capable, helper-routable)."""
+    for arg in list(cmd)[:3]:
+        if str(arg).lower().endswith("gpt_tool.py"):
+            return True
+    return False
+
+
 def _strip_gpt_invocation(cmd: List[str]) -> List[str]:
     args = list(cmd)
     if len(args) >= 3 and args[1].lower().endswith("gpt_tool.py"):
@@ -997,16 +1049,19 @@ def _run_gpt_tool_inline(args: List[str], line_cb=None, timeout: float = 3600) -
 
     try:
         if macos_priv.gpt_args_need_priv(args):
-            return _via_helper()
-        return _inline()
+            rc, stderr_text = _via_helper()
+            return rc, macos_priv.annotate_disk_oserror(stderr_text)
+        rc, stderr_text = _inline()
+        return rc, macos_priv.annotate_disk_oserror(stderr_text)
     except macos_priv.MacOSPrivCancelled:
         raise RuntimeError("未授权管理员权限，无法访问存储设备。请在系统密码框中允许后重试。")
     except macos_priv.MacOSPrivIOError as e:
         raise RuntimeError(str(e)) from e
     except OSError as e:
-        if getattr(e, "errno", None) == 13:
+        if getattr(e, "errno", None) in (1, 13, 16):
             try:
-                return _via_helper()
+                rc, stderr_text = _via_helper()
+                return rc, macos_priv.annotate_disk_oserror(stderr_text)
             except macos_priv.MacOSPrivCancelled:
                 raise RuntimeError("未授权管理员权限，无法访问存储设备。请在系统密码框中允许后重试。")
             except macos_priv.MacOSPrivIOError as he:
@@ -1030,9 +1085,64 @@ def fmt_size(v: int) -> str:
     return f"{n:.2f} {units[i]}"
 
 
+def _unique_path(path: str) -> str:
+    """已存在同名文件时追加 `` (1)`` / `` (2)`` …，避免静默覆盖。
+
+    云端对象常是 ``boot_a.img`` 这类固定名字，多次下载到同一目录必然撞名；
+    覆盖别人的文件比多一个后缀危险得多。
+    """
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    i = 1
+    while True:
+        candidate = f"{stem} ({i}){ext}"
+        if not os.path.exists(candidate):
+            return candidate
+        i += 1
+
+
+# Partition role colours for the "#" column dot. Roles are matched by name
+# prefix, so system_a / system_ext both read as "system".
+_PARTITION_ROLE_COLORS = {
+    "boot": "#2563EB",
+    "system": "#7C3AED",
+    "vendor": "#0891B2",
+    "userdata": "#16A34A",
+    "cache": "#D97706",
+    "recovery": "#DC2626",
+    "misc": "#6B7280",
+    "metadata": "#475569",
+    "persist": "#DB2777",
+    "modem": "#0D9488",
+}
+# Stable fallback for unknown names: same name always maps to the same colour.
+_PARTITION_FALLBACK_COLORS = [
+    "#1D4ED8", "#9333EA", "#0E7490", "#15803D", "#B45309",
+    "#B91C1C", "#4B5563", "#334155", "#BE185D", "#0F766E",
+]
+# Logical size of the "#" column dot; the tables set iconSize to match so Qt
+# never scales the pixmap up (which was what made the rim look rough).
+PARTITION_DOT_SIZE = 14
+
+
+def partition_role_color(name: str) -> str:
+    """Colour for a partition name, by role with a stable hash fallback."""
+    n = str(name or "").strip().lower()
+    for role, color in _PARTITION_ROLE_COLORS.items():
+        if n == role or n.startswith(role + "_") or n.startswith(role + "-"):
+            return color
+    idx = sum(ord(c) for c in n) % len(_PARTITION_FALLBACK_COLORS) if n else 0
+    return _PARTITION_FALLBACK_COLORS[idx]
+
+
 # 与 tools/gpt_tool.py 的 SECTOR_SIZE 及分区表数组读取上限保持一致
 DISK_SECTOR_SIZE = 512
 GPT_PARTITION_ENTRY_ARRAY_CAP_BYTES = 8 * 1024 * 1024
+# Footer height that shows ~9 lines of the dark log view at 720p. The splitter was
+# pinned to 147px (a 92px log) while QStackedWidget's 477px minimumSizeHint held it
+# hostage; every dense page is scrollable now, so this floor is reachable.
+FOOTER_COMFORT = 240
 
 
 @dataclass(frozen=True)
@@ -1463,6 +1573,3302 @@ def collect_device_info(disk_number: int, gpt: Optional[Dict[str, Any]] = None) 
     return {"hw": hw or {}, "gpt": gpt_data, "android": android, "gpt_error": gpt_error}
 
 
+HEX_BYTES_PER_ROW = 16
+# Search-hit colours, painted directly (same approach as the hover highlight).
+HEX_MATCH_BG = "#FDE68A"
+HEX_MATCH_ACTIVE_BG = "#F59E0B"
+HEX_MATCH_FG = "#111827"
+# Feature bits gating the hex viewer (mirrors the existing license vocabulary).
+LICENSE_FEATURE_HEX_READ = "hex_read"
+LICENSE_FEATURE_HEX_WRITE = "hex_write"
+
+
+def hex_dump_lines(data: bytes, base_offset: int) -> List[Tuple[int, str, str]]:
+    """Split a buffer into (offset, hex pairs, ascii) rows of 16 bytes."""
+    rows: List[Tuple[int, str, str]] = []
+    for r in range(0, len(data), HEX_BYTES_PER_ROW):
+        chunk = data[r : r + HEX_BYTES_PER_ROW]
+        hex_part = " ".join(f"{b:02X}" for b in chunk)
+        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        rows.append((base_offset + r, hex_part, ascii_part))
+    return rows
+
+
+def parse_hex_byte(text: str) -> Optional[int]:
+    """Parse one edited byte cell; None when the text is not a valid byte."""
+    s = str(text or "").strip().upper()
+    if not s:
+        return None
+    if len(s) > 2:
+        return None
+    try:
+        v = int(s, 16)
+    except ValueError:
+        return None
+    return v if 0 <= v <= 0xFF else None
+
+
+def parse_hex_pattern(text: str) -> Optional[bytes]:
+    """Parse a hex search pattern into bytes; None when it is not valid.
+
+    Accepts the shapes operators actually type: ``DE AD BE EF``, ``deadbeef``,
+    ``0xDE,0xAD`` and ``0xDE 0xAD``. An odd number of nibbles is rejected rather
+    than padded, because a silently guessed low nibble would search the wrong data.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    s = raw.lower().replace("0x", " ").replace(",", " ")
+    tokens = [t for t in s.split() if t]
+    if not tokens:
+        return None
+    out = bytearray()
+    for tok in tokens:
+        if len(tok) > 2:
+            # A run typed without separators: "deadbeef"
+            if len(tok) % 2 != 0:
+                return None
+            for i in range(0, len(tok), 2):
+                pair = tok[i : i + 2]
+                try:
+                    out.append(int(pair, 16))
+                except ValueError:
+                    return None
+            continue
+        if len(tok) == 1:
+            return None
+        try:
+            out.append(int(tok, 16))
+        except ValueError:
+            return None
+    return bytes(out) if out else None
+
+
+def parse_ascii_pattern(text: str, *, ignore_case: bool = False) -> bytes:
+    """Encode an ASCII search pattern; case folding is done on bytes, not on the UI string."""
+    s = str(text or "")
+    if not s:
+        return b""
+    data = s.encode("utf-8", "replace")
+    return data.lower() if ignore_case else data
+
+
+def find_all_offsets(buf: bytes, needle: bytes, *, ignore_case: bool = False) -> List[int]:
+    """All start offsets of ``needle`` in ``buf``, including overlapping matches.
+
+    Overlap matters here: when hunting a byte sequence such as ``AA AA`` inside
+    ``AA AA AA`` the operator wants two hits, and a plain ``str.find`` walk that
+    always advances by ``len(needle)`` would report one. Advancing by the pattern's
+    own border (``AAAA`` → 1, ``DEADBEEF`` → 8) keeps it linear instead of
+    rescanning every byte position.
+    """
+    if not needle or not buf:
+        return []
+    hay = bytes(buf)
+    pat = needle.lower() if ignore_case else needle
+    if ignore_case:
+        hay = hay.lower()
+    hits: List[int] = []
+    start = 0
+    step = _pattern_advance(pat)
+    while True:
+        idx = hay.find(pat, start)
+        if idx < 0:
+            break
+        hits.append(idx)
+        start = idx + step
+    return hits
+
+
+def _pattern_advance(pat: bytes) -> int:
+    """Bytes to advance after a hit so self-overlapping matches are not missed."""
+    n = len(pat)
+    for k in range(n - 1, 0, -1):
+        if pat[:k] == pat[n - k :]:
+            return n - k
+    return max(1, n)
+
+
+def replace_at_offsets(
+    buf: bytes, offsets: List[int], needle: bytes, replacement: bytes
+) -> Tuple[bytes, int]:
+    """Overwrite ``needle`` with ``replacement`` at every offset; returns (buf, count).
+
+    Replacement length must equal the pattern length: growing or shrinking the data
+    would shift every later offset, and on a sector-editable device that means the
+    operator's "replace" quietly rewrites more than they reviewed.
+    """
+    if len(needle) != len(replacement):
+        return bytes(buf), 0
+    out = bytearray(buf)
+    done = 0
+    for off in offsets:
+        if off < 0 or off + len(needle) > len(out):
+            continue
+        out[off : off + len(needle)] = replacement
+        done += 1
+    return bytes(out), done
+
+
+def hex_span_for_offsets(offsets: List[int], needle_len: int, *, sector: int = DISK_SECTOR_SIZE) -> Optional[Tuple[int, int]]:
+    """Sector-aligned byte range covering every hit: (start, end_exclusive)."""
+    if not offsets or needle_len <= 0:
+        return None
+    lo = min(offsets)
+    hi = max(offsets) + needle_len
+    start = (lo // sector) * sector
+    end = ((hi + sector - 1) // sector) * sector
+    return start, end
+
+
+class HexByteGrid(QtWidgets.QWidget):
+    """16-byte-per-row hex grid with ASCII gutter, hover sync and inline editing.
+
+    Drawn by hand rather than with a QTableWidget: a 32x16 grid of table cells is
+    heavy to rebuild on every sector change, and we need the byte cell, the ASCII
+    cell and the hover highlight to agree pixel-for-pixel.
+    """
+
+    byteEdited = QtCore.Signal(int, int)  # row index, byte index within the row
+    CELL_W = 26  # "00" glyphs (2x12) + 2px breathing room
+    ROW_H = 22
+    OFFSET_W = 96  # width of "00000000" in the fixed font
+    ASCII_CELL_W = 13  # one glyph (12) + 1, so ASCII never overlaps itself
+    PAD = 12  # margin around the whole grid
+    GAP = 14  # gap: offset|hex and hex|ASCII
+    HEADER_H = 20  # the column-label band owns its own row
+    MIN_ROWS = 6
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._data = bytearray()
+        self._base = 0
+        self._hover: Optional[Tuple[int, int]] = None
+        self._cursor: Optional[Tuple[int, int]] = None
+        self._edit_buf = ""
+        # Search results for the sector currently on screen: (start, end) pairs as
+        # byte indices inside ``_data``, plus which one "find next" landed on.
+        self._match_spans: List[Tuple[int, int]] = []
+        self._match_active: Optional[int] = None
+        self._font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        self._font.setPointSize(9)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        # Deliberately no "32 rows" minimum height: QStackedWidget takes the largest
+        # minimumSizeHint across *all* its pages, so a tall hidden page would push the
+        # whole main window's minimum height past the screen and squeeze the log footer
+        # out of view. The grid lives inside a QScrollArea; sizeHint asks for the rows
+        # it needs and the scroll area decides how much of that is visible.
+        self.setMinimumHeight(self._grid_top() + self.MIN_ROWS * self.ROW_H + self.PAD)
+        self._ensure_memory()
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802
+        rows = max(self.MIN_ROWS, self._row_count())
+        width = self._grid_width()
+        return QtCore.QSize(width, self._grid_top() + rows * self.ROW_H + self.PAD)
+
+    def _grid_width(self) -> int:
+        return (
+            self.PAD * 2
+            + self.OFFSET_W
+            + self.GAP * 2
+            + HEX_BYTES_PER_ROW * (self.CELL_W + self.ASCII_CELL_W)
+        )
+
+    def set_data(self, data: bytes, base_offset: int) -> None:
+        self._data = bytearray(data)
+        self._base = int(base_offset)
+        self._hover = None
+        self._cursor = None
+        self._edit_buf = ""
+        self._match_spans = []
+        self._match_active = None
+        self._ensure_memory()
+        # The scroll area does not resize us (widgetResizable is False so the grid can
+        # stay taller than the viewport); claim the height our rows actually need.
+        hint = self.sizeHint()
+        if self.size() != hint:
+            self.resize(hint)
+        self.updateGeometry()
+        self.update()
+
+    def data(self) -> bytearray:
+        return bytearray(self._data)
+
+    def set_matches(self, spans: List[Tuple[int, int]], active: Optional[int] = None) -> None:
+        """Highlight search hits inside the loaded sector.
+
+        ``spans`` are byte indices into the current buffer; the page translates
+        target-relative offsets into these so the grid never has to know about
+        partitions or files.
+        """
+        cleaned: List[Tuple[int, int]] = []
+        for span in spans or []:
+            try:
+                a, b = int(span[0]), int(span[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            a = max(0, a)
+            b = min(len(self._data), b)
+            if b > a:
+                cleaned.append((a, b))
+        self._match_spans = cleaned
+        if active is not None and 0 <= int(active) < len(cleaned):
+            self._match_active = int(active)
+        else:
+            self._match_active = None
+        self.update()
+
+    def clear_matches(self) -> None:
+        if self._match_spans or self._match_active is not None:
+            self._match_spans = []
+            self._match_active = None
+            self.update()
+
+    def _match_style(self, idx: int) -> Optional[str]:
+        """``"active"`` / ``"hit"`` / None for one byte index of the current buffer."""
+        for n, (a, b) in enumerate(self._match_spans):
+            if a <= idx < b:
+                return "active" if n == self._match_active else "hit"
+        return None
+
+    def is_modified(self) -> bool:
+        return bool(self._memory) and self._data != self._memory
+
+    def modified_offsets(self) -> List[int]:
+        return [i for i, (a, b) in enumerate(zip(self._data, self._memory)) if a != b]
+
+    def _ensure_memory(self) -> None:
+        self._memory = bytearray(self._data)
+
+    def accept_changes(self) -> None:
+        """Treat the current buffer as the baseline (after a successful write)."""
+        self._ensure_memory()
+
+    # ---- geometry -----------------------------------------------------
+    def _row_count(self) -> int:
+        return max(1, (len(self._data) + HEX_BYTES_PER_ROW - 1) // HEX_BYTES_PER_ROW)
+
+    def _grid_top(self) -> int:
+        """First data row's y: the column-label band gets its own space above it."""
+        return self.PAD // 2 + self.HEADER_H + 4
+
+    def _col_x(self, col: int) -> int:
+        return self.PAD + self.OFFSET_W + self.GAP + col * self.CELL_W
+
+    def _ascii_x(self, col: int) -> int:
+        return (
+            self.PAD
+            + self.OFFSET_W
+            + self.GAP
+            + HEX_BYTES_PER_ROW * self.CELL_W
+            + self.GAP
+            + col * self.ASCII_CELL_W
+        )
+
+    def _header_rect(self, col: int) -> QtCore.QRect:
+        """Same x/width as ``_byte_rect`` so a label is centred over its column."""
+        return QtCore.QRect(self._col_x(col), self.PAD // 2, self.CELL_W, self.HEADER_H)
+
+    def _byte_rect(self, row: int, col: int) -> QtCore.QRect:
+        return QtCore.QRect(self._col_x(col), self._grid_top() + row * self.ROW_H, self.CELL_W, self.ROW_H)
+
+    def _ascii_rect(self, row: int, col: int) -> QtCore.QRect:
+        return QtCore.QRect(
+            self._ascii_x(col), self._grid_top() + row * self.ROW_H, self.ASCII_CELL_W, self.ROW_H
+        )
+
+    def _offset_rect(self, row: int) -> QtCore.QRect:
+        return QtCore.QRect(
+            self.PAD, self._grid_top() + row * self.ROW_H, self.OFFSET_W, self.ROW_H
+        )
+
+    def _hit(self, pos: QtCore.QPoint) -> Optional[Tuple[int, int]]:
+        for r in range(self._row_count()):
+            for c in range(HEX_BYTES_PER_ROW):
+                if r * HEX_BYTES_PER_ROW + c >= len(self._data):
+                    return None
+                if self._byte_rect(r, c).contains(pos) or self._ascii_rect(r, c).contains(pos):
+                    return (r, c)
+        return None
+
+    # ---- input --------------------------------------------------------
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        hit = self._hit(event.position().toPoint())
+        if hit != self._hover:
+            self._hover = hit
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:  # noqa: N802
+        self._hover = None
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        hit = self._hit(event.position().toPoint())
+        if hit is not None:
+            self._cursor = hit
+            self._edit_buf = ""
+            self.setFocus()
+            self.update()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802
+        if self._cursor is None:
+            return super().keyPressEvent(event)
+        row, col = self._cursor
+        key = event.key()
+        if key in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Right, QtCore.Qt.Key.Key_Up, QtCore.Qt.Key.Key_Down):
+            dr, dc = {QtCore.Qt.Key.Key_Left: (0, -1), QtCore.Qt.Key.Key_Right: (0, 1),
+                      QtCore.Qt.Key.Key_Up: (-1, 0), QtCore.Qt.Key.Key_Down: (1, 0)}[key]
+            nr, nc = row + dr, col + dc
+            if nr < 0:
+                nr, nc = row, max(0, col - 1) if dc == 0 else nc
+            if 0 <= nr < self._row_count() and 0 <= nc < HEX_BYTES_PER_ROW:
+                if nr * HEX_BYTES_PER_ROW + nc < len(self._data):
+                    self._cursor = (nr, nc)
+                    self._edit_buf = ""
+                    self.update()
+            return
+        text = event.text().strip().upper()
+        if text and all(ch in "0123456789ABCDEF" for ch in text):
+            self._edit_buf = (self._edit_buf + text)[-2:]
+            idx = row * HEX_BYTES_PER_ROW + col
+            if len(self._edit_buf) == 2 and idx < len(self._data):
+                self._data[idx] = int(self._edit_buf, 16)
+                self._edit_buf = ""
+                self.byteEdited.emit(row, col)
+                # Advance so typing a run of bytes flows left to right.
+                if col + 1 < HEX_BYTES_PER_ROW and idx + 1 < len(self._data):
+                    self._cursor = (row, col + 1)
+                elif (row + 1) * HEX_BYTES_PER_ROW < len(self._data):
+                    self._cursor = (row + 1, 0)
+            self.update()
+            return
+        super().keyPressEvent(event)
+
+    # ---- painting -----------------------------------------------------
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:  # noqa: N802
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+        painter.fillRect(self.rect(), QtGui.QColor("#FFFFFF"))
+        painter.setFont(self._font)
+        center = int(QtCore.Qt.AlignmentFlag.AlignCenter)
+        right_center = int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        # Header band. Each label is drawn into the very same rectangle its byte
+        # column uses, so the two can never drift apart the way a space-separated
+        # string did (monospace advance != CELL_W).
+        header_rect = QtCore.QRect(self.PAD, self.PAD // 2, self.OFFSET_W, self.HEADER_H)
+        painter.setPen(QtGui.QColor("#9CA3AF"))
+        painter.drawText(header_rect, right_center, "OFFSET")
+        for c in range(HEX_BYTES_PER_ROW):
+            painter.drawText(self._header_rect(c), center, f"{c:02X}")
+        ascii_header = QtCore.QRect(
+            self._ascii_x(0),
+            self.PAD // 2,
+            HEX_BYTES_PER_ROW * self.ASCII_CELL_W,
+            self.HEADER_H,
+        )
+        painter.drawText(
+            ascii_header,
+            int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter),
+            "ASCII",
+        )
+        # Hairline under the band plus a vertical rule between hex and ASCII: both
+        # live above the first data row, so neither steals height from it.
+        rule_y = self._grid_top() - 3
+        if rule_y > header_rect.bottom():
+            painter.setPen(QtGui.QColor("#E5E7EB"))
+            painter.drawLine(self.PAD, rule_y, self.width() - self.PAD, rule_y)
+        sep_x = self.PAD + self.OFFSET_W + self.GAP + HEX_BYTES_PER_ROW * self.CELL_W + self.GAP // 2
+        painter.setPen(QtGui.QColor("#E5E7EB"))
+        painter.drawLine(sep_x, self.PAD // 2, sep_x, self.height() - self.PAD)
+
+        if not self._data:
+            painter.setPen(QtGui.QColor("#9CA3AF"))
+            empty = QtCore.QRect(self.PAD, self._grid_top(), self._grid_width() - self.PAD * 2, self.ROW_H)
+            painter.drawText(
+                empty,
+                int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter),
+                "no data",
+            )
+            return
+
+        for r in range(self._row_count()):
+            off_rect = self._offset_rect(r)
+            row_hovered = self._hover is not None and self._hover[0] == r
+            painter.setPen(QtGui.QColor("#2563EB" if row_hovered else "#6B7280"))
+            painter.drawText(off_rect, right_center, f"{self._base + r * HEX_BYTES_PER_ROW:08X}")
+            for c in range(HEX_BYTES_PER_ROW):
+                idx = r * HEX_BYTES_PER_ROW + c
+                if idx >= len(self._data):
+                    break
+                b = self._data[idx]
+                cell = self._byte_rect(r, c)
+                hovered = self._hover == (r, c)
+                match = self._match_style(idx)
+                if match and not hovered:
+                    painter.fillRect(cell, QtGui.QColor(HEX_MATCH_ACTIVE_BG if match == "active" else HEX_MATCH_BG))
+                if hovered or self._cursor == (r, c):
+                    painter.fillRect(cell, QtGui.QColor("#2563EB") if hovered else QtGui.QColor("#DBEAFE"))
+                if b == 0:
+                    fg = QtGui.QColor("#D1D5DB")
+                elif b == 0xFF:
+                    fg = QtGui.QColor("#D97706")
+                else:
+                    fg = QtGui.QColor("#111827")
+                if hovered:
+                    fg = QtGui.QColor("#FFFFFF")
+                elif match:
+                    fg = QtGui.QColor(HEX_MATCH_FG)
+                painter.setPen(fg)
+                if self._cursor == (r, c) and self._edit_buf:
+                    txt = self._edit_buf.ljust(2, "_")
+                else:
+                    txt = f"{b:02X}"
+                painter.drawText(cell, center, txt)
+                a_cell = self._ascii_rect(r, c)
+                if hovered:
+                    painter.fillRect(a_cell, QtGui.QColor("#2563EB"))
+                elif match:
+                    painter.fillRect(a_cell, QtGui.QColor(HEX_MATCH_ACTIVE_BG if match == "active" else HEX_MATCH_BG))
+                painter.setPen(QtGui.QColor("#FFFFFF") if hovered else QtGui.QColor(HEX_MATCH_FG if match else "#6B7280"))
+                painter.drawText(a_cell, center, chr(b) if 32 <= b < 127 else ".")
+
+
+HEX_MODE_PARTITION = "partition"
+HEX_MODE_FILE = "file"
+HEX_GPT_POLL_MAX = 12
+
+
+class HexViewPage(QtWidgets.QWidget):
+    """Sector-level hex viewer/editor bound to one partition or one local file.
+
+    Deliberately narrower than "the whole physical drive": hand-writing a raw
+    whole-disk sector is almost always a mistake, while the operator thinks in
+    partitions ("system", "userdata") or in image files. Partition writes still go
+    through ``gpt_tool.py write --verify`` so the existing bounds check and progress
+    plumbing apply; file writes are a plain seek+write. Both are guarded by a
+    confirmation, an automatic backup of the original bytes, and a read-back compare.
+    """
+
+    def __init__(self, host: "MainWindow", parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._host = host
+        self._mode = HEX_MODE_PARTITION
+        self._part: Optional[Dict[str, Any]] = None
+        self._file_path = ""
+        self._sector = 0
+        self._sector_data = b""
+        self._gpt_poll_ticks = 0
+        # Search state: hits are target-relative byte offsets, `_find_active` indexes
+        # them, and `_find_seq` discards results from a superseded background scan.
+        self._find_hits: List[int] = []
+        self._find_active = -1
+        self._find_pattern = b""
+        self._find_pattern_ci = False
+        self._find_seq = 0
+        self._search_busy = False
+        self._gpt_poll = QtCore.QTimer(self)
+        self._gpt_poll.setInterval(400)
+        self._gpt_poll.timeout.connect(self._on_gpt_poll)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        # The page is three zones rather than one row of mixed controls:
+        #   ① source zone   — title + data source + the per-source target row
+        #   ② navigate zone — target description / sector stepper / find entry
+        #   ③ data zone     — the byte grid, then the search-result band beneath it
+        # A hairline separates ②→③ and the results strip owns its own caption so the
+        # grid never competes with status text for the same line.
+        card = QtWidgets.QFrame()
+        card.setObjectName("contentCard")
+        card_lay = QtWidgets.QVBoxLayout(card)
+        card_lay.setContentsMargins(16, 12, 16, 12)
+        card_lay.setSpacing(10)
+
+        # ---- ① source zone ------------------------------------------------
+        self.lb_title = QtWidgets.QLabel(host._t("十六进制查看器", "Hex Viewer"))
+        self.lb_title.setObjectName("cardTitle")
+        lb_mode = QtWidgets.QLabel(host._t("数据源：", "Source:"))
+        lb_mode.setObjectName("cardSubtitle")
+        self._lb_mode_caption = lb_mode
+        top = QtWidgets.QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(10)
+        top.addWidget(self.lb_title)
+        top.addSpacing(6)
+        top.addWidget(lb_mode)
+        self.cb_mode = QtWidgets.QComboBox()
+        self.cb_mode.setMinimumWidth(120)
+        self.cb_mode.addItem(host._t("设备分区", "Device partition"), HEX_MODE_PARTITION)
+        self.cb_mode.addItem(host._t("本地文件", "Local file"), HEX_MODE_FILE)
+        self.cb_mode.currentIndexChanged.connect(self._on_mode_changed)
+        top.addWidget(self.cb_mode)
+        self.target_stack = QtWidgets.QStackedWidget()
+        self.target_stack.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        self.target_stack.addWidget(self._build_partition_row(host))
+        self.target_stack.addWidget(self._build_file_row(host))
+        top.addWidget(self.target_stack, 1)
+        card_lay.addLayout(top)
+
+        # ---- ② navigate zone ----------------------------------------------
+        # The caption line names the target; the controls act on it. They sit 6px
+        # apart (proximity) while the zones around them keep the full 12px, so the
+        # controls read as one block instead of a stack of unrelated rows.
+        nav_zone = QtWidgets.QWidget()
+        nav_zone_lay = QtWidgets.QVBoxLayout(nav_zone)
+        nav_zone_lay.setContentsMargins(0, 0, 0, 0)
+        nav_zone_lay.setSpacing(6)
+        info_row = QtWidgets.QHBoxLayout()
+        info_row.setContentsMargins(0, 0, 0, 0)
+        info_row.setSpacing(10)
+        self.lb_info = _ElidedLabel("")
+        self.lb_info.setObjectName("cardSubtitle")
+        self.lb_info.setMinimumWidth(0)
+        info_row.addWidget(self.lb_info, 1)
+        self.lb_total = _ElidedLabel("", align_right=True, max_hint_width=280)
+        self.lb_total.setObjectName("cardSubtitle")
+        info_row.addWidget(self.lb_total)
+        nav_zone_lay.addLayout(info_row)
+
+        nav = QtWidgets.QHBoxLayout()
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(8)
+        lb_sector = QtWidgets.QLabel(host._t("扇区：", "Sector:"))
+        lb_sector.setObjectName("cardSubtitle")
+        self._lb_sector_caption = lb_sector
+        nav.addWidget(lb_sector)
+        self.le_sector = QtWidgets.QLineEdit("0")
+        self.le_sector.setFixedWidth(120)
+        self.le_sector.returnPressed.connect(self.on_goto)
+        nav.addWidget(self.le_sector)
+        self.btn_goto = QtWidgets.QPushButton(host._t("跳转", "Go"))
+        self.btn_goto.setObjectName("ghostBtn")
+        self.btn_goto.clicked.connect(self.on_goto)
+        nav.addWidget(self.btn_goto)
+        self.btn_prev = QtWidgets.QPushButton("‹")
+        self.btn_prev.setObjectName("ghostBtn")
+        self.btn_prev.setFixedWidth(36)
+        self.btn_prev.setToolTip(host._t("上一扇区", "Previous sector"))
+        self.btn_prev.clicked.connect(lambda: self.goto_sector(self._sector - 1))
+        nav.addWidget(self.btn_prev)
+        self.btn_next = QtWidgets.QPushButton("›")
+        self.btn_next.setObjectName("ghostBtn")
+        self.btn_next.setFixedWidth(36)
+        self.btn_next.setToolTip(host._t("下一扇区", "Next sector"))
+        self.btn_next.clicked.connect(lambda: self.goto_sector(self._sector + 1))
+        nav.addWidget(self.btn_next)
+        nav.addStretch(1)
+        self.btn_find_open = QtWidgets.QPushButton(host._t("查找与替换…", "Find & Replace…"))
+        self.btn_find_open.setObjectName("ghostBtn")
+        self.btn_find_open.setToolTip(
+            host._t("在整段目标或当前扇区里查找、等长替换（Ctrl+F）", "Find and equal-length replace (Ctrl+F)")
+        )
+        self.btn_find_open.clicked.connect(self.open_search_dialog)
+        nav.addWidget(self.btn_find_open)
+        nav_zone_lay.addLayout(nav)
+        card_lay.addWidget(nav_zone)
+
+        # ---- ③ data zone ---------------------------------------------------
+        # The grid keeps its natural height for one sector; a scroll area keeps the
+        # page's minimum height small so the log / task footer is never pushed out.
+        self.grid = HexByteGrid()
+        self.grid.byteEdited.connect(self._on_byte_edited)
+        self.grid_scroll = QtWidgets.QScrollArea()
+        self.grid_scroll.setWidgetResizable(False)
+        self.grid_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.grid_scroll.setStyleSheet("QScrollArea { background:#FFFFFF; border:none; }")
+        self.grid_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.grid_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.grid_scroll.setWidget(self.grid)
+        card_lay.addWidget(self.grid_scroll, 1)
+
+        # Search results sit under the data they describe — the toolbar keeps no
+        # status text, so filling results can never change the page's width.
+        self.result_strip = _HexResultStrip(host)
+        self.result_strip.set_jump_handler(self._goto_hit)
+        self.result_strip.set_clear_handler(self._clear_find_results)
+        # Alias kept for the ~20 find call sites and the layout assertions.
+        self.lb_find_badge = self.result_strip.summary()
+        card_lay.addWidget(self.result_strip)
+
+        bottom = QtWidgets.QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(8)
+        self.lb_diff = QtWidgets.QLabel("")
+        self.lb_diff.setObjectName("cardSubtitle")
+        bottom.addWidget(self.lb_diff, 1)
+        self.btn_revert = QtWidgets.QPushButton(host._t("撤销修改", "Revert"))
+        self.btn_revert.setObjectName("ghostBtn")
+        self.btn_revert.clicked.connect(self.on_revert)
+        bottom.addWidget(self.btn_revert)
+        self.btn_write = QtWidgets.QPushButton(host._t("写回本扇区", "Write sector"))
+        self.btn_write.setObjectName("dangerBtn")
+        self.btn_write.clicked.connect(self.on_write_sector)
+        bottom.addWidget(self.btn_write)
+        card_lay.addLayout(bottom)
+
+        # The card is added directly: the grid already lives in its own scroll area, so
+        # the page's minimum height is 90px and nothing here can starve the footer.
+        # Wrapping the card once more would just let it compress to the viewport and
+        # steal rows from the grid.
+        lay.addWidget(card, 1)
+        # Built once and kept hidden: every find/replace widget keeps its attribute
+        # name on the page, so the ~20 call sites never have to know it moved into a
+        # dialog. Only the parent changed.
+        self._build_search_dialog(host)
+        self._find_shortcut = QtGui.QShortcut(
+            QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Find), self
+        )
+        self._find_shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._find_shortcut.activated.connect(self.open_search_dialog)
+        self._refresh_actions()
+
+    # ---- helpers ------------------------------------------------------
+    def _build_partition_row(self, host: "MainWindow") -> QtWidgets.QWidget:
+        """Target row for device-partition mode."""
+        part_page = QtWidgets.QWidget()
+        part_row = QtWidgets.QHBoxLayout(part_page)
+        part_row.setContentsMargins(0, 0, 0, 0)
+        part_row.setSpacing(8)
+        lb_part = QtWidgets.QLabel(host._t("分区：", "Partition:"))
+        lb_part.setObjectName("cardSubtitle")
+        self._lb_part_caption = lb_part
+        part_row.addWidget(lb_part)
+        self.cb_partition = QtWidgets.QComboBox()
+        self.cb_partition.setMinimumWidth(160)
+        # A combo's size hint is its widest entry, so a long partition name would set
+        # the whole row's (and the page's) minimum width. Claim a modest fixed slice
+        # and let the popup show the full text.
+        self.cb_partition.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cb_partition.setMinimumContentsLength(10)
+        self.cb_partition.currentIndexChanged.connect(self._on_partition_changed)
+        part_row.addWidget(self.cb_partition, 1)
+        self.btn_reload_parts = QtWidgets.QPushButton(host._t("刷新分区", "Reload"))
+        self.btn_reload_parts.setObjectName("ghostBtn")
+        self.btn_reload_parts.clicked.connect(lambda: self.refresh_targets(force=True))
+        part_row.addWidget(self.btn_reload_parts)
+        return part_page
+
+    def _build_file_row(self, host: "MainWindow") -> QtWidgets.QWidget:
+        """Target row for local-file mode."""
+        file_page = QtWidgets.QWidget()
+        file_row = QtWidgets.QHBoxLayout(file_page)
+        file_row.setContentsMargins(0, 0, 0, 0)
+        file_row.setSpacing(8)
+        lb_file = QtWidgets.QLabel(host._t("文件：", "File:"))
+        lb_file.setObjectName("cardSubtitle")
+        self._lb_file_caption = lb_file
+        file_row.addWidget(lb_file)
+        self.le_file = QtWidgets.QLineEdit("")
+        self.le_file.setPlaceholderText(host._t("选择 .bin / .img 文件", "Pick a .bin / .img file"))
+        self.le_file.editingFinished.connect(self._on_file_path_edited)
+        file_row.addWidget(self.le_file, 1)
+        self.btn_browse = QtWidgets.QPushButton(host._t("浏览…", "Browse…"))
+        self.btn_browse.setObjectName("ghostBtn")
+        self.btn_browse.clicked.connect(self.on_browse_file)
+        file_row.addWidget(self.btn_browse)
+        return file_page
+
+    def _clear_find_results(self) -> None:
+        """「清除结果」: drop highlights and the band, keeping the target intact."""
+        self._find_hits = []
+        self._find_active = -1
+        self._find_pattern = b""
+        self._find_seq += 1
+        self._search_busy = False
+        if hasattr(self, "grid"):
+            self.grid.clear_matches()
+        if hasattr(self, "lb_find_status"):
+            self.lb_find_status.setText("")
+
+    def open_search_dialog(self) -> None:
+        """Show the find/replace dialog (non-modal, single instance)."""
+        dlg = getattr(self, "_search_dlg", None)
+        if dlg is None:
+            return
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        self.le_find.setFocus()
+        self.le_find.selectAll()
+
+    def _build_search_dialog(self, host: "MainWindow") -> QtWidgets.QDialog:
+        """Find / replace dialog: mode, keyword, scope, actions, replacement, status.
+
+        Non-modal on purpose: ``on_find_all`` refreshes the status from a background
+        scan callback, and the operator wants to watch the grid highlights move
+        while the dialog stays open.
+        """
+        dlg = QtWidgets.QDialog(self)
+        dlg.setObjectName("hexSearchDialog")
+        dlg.setWindowTitle(host._t("查找与替换", "Find and Replace"))
+        dlg.setModal(False)
+        dlg.setMinimumWidth(560)
+        outer = QtWidgets.QVBoxLayout(dlg)
+        outer.setContentsMargins(16, 16, 16, 16)
+        outer.setSpacing(10)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("contentCard")
+        card_lay = QtWidgets.QVBoxLayout(card)
+        card_lay.setContentsMargins(14, 14, 14, 14)
+        card_lay.setSpacing(8)
+
+        lb_title = QtWidgets.QLabel(host._t("在目标中查找", "Find in target"))
+        lb_title.setObjectName("cardTitle")
+        self._lb_dlg_title = lb_title
+        card_lay.addWidget(lb_title)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.cb_find_mode = QtWidgets.QComboBox()
+        self.cb_find_mode.setMinimumWidth(92)
+        self.cb_find_mode.addItem(host._t("十六进制", "Hex bytes"), "hex")
+        self.cb_find_mode.addItem(host._t("ASCII 文本", "ASCII text"), "ascii")
+        self.cb_find_mode.currentIndexChanged.connect(self._on_find_mode_changed)
+        row.addWidget(self.cb_find_mode)
+
+        self.le_find = QtWidgets.QLineEdit()
+        self.le_find.setObjectName("hexFindInput")
+        self.le_find.setPlaceholderText(host._t("查找：DE AD BE EF 或 0xDE,0xAD", "Find: DE AD BE EF or 0xDE,0xAD"))
+        self.le_find.setMinimumWidth(120)
+        self.le_find.returnPressed.connect(self.on_find_next)
+        self.le_find.textChanged.connect(lambda _: self._invalidate_find_cache())
+        row.addWidget(self.le_find, 1)
+
+        self.cb_find_scope = QtWidgets.QComboBox()
+        self.cb_find_scope.setMinimumWidth(96)
+        self.cb_find_scope.addItem(host._t("整个目标", "Whole target"), "target")
+        self.cb_find_scope.addItem(host._t("当前扇区", "This sector"), "sector")
+        self.cb_find_scope.currentIndexChanged.connect(lambda _: self._invalidate_find_cache())
+        row.addWidget(self.cb_find_scope)
+        card_lay.addLayout(row)
+
+        actions = QtWidgets.QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(8)
+        self.cb_find_ignore_case = QtWidgets.QCheckBox(host._t("忽略大小写", "Ignore case"))
+        self.cb_find_ignore_case.setToolTip(
+            host._t("仅 ASCII 文本模式生效。", "Applies to ASCII text mode only.")
+        )
+        self.cb_find_ignore_case.toggled.connect(lambda _: self._invalidate_find_cache())
+        actions.addWidget(self.cb_find_ignore_case)
+        actions.addStretch(1)
+        self.btn_find_prev = QtWidgets.QPushButton(host._t("上一个", "Previous"))
+        self.btn_find_prev.setObjectName("ghostBtn")
+        self.btn_find_prev.clicked.connect(self.on_find_prev)
+        actions.addWidget(self.btn_find_prev)
+        self.btn_find_next = QtWidgets.QPushButton(host._t("下一个", "Next"))
+        self.btn_find_next.setObjectName("ghostBtn")
+        self.btn_find_next.clicked.connect(self.on_find_next)
+        actions.addWidget(self.btn_find_next)
+        self.btn_find_all = QtWidgets.QPushButton(host._t("全部匹配", "Find all"))
+        self.btn_find_all.setObjectName("ghostBtn")
+        self.btn_find_all.clicked.connect(self.on_find_all)
+        actions.addWidget(self.btn_find_all)
+        card_lay.addLayout(actions)
+
+        rule = QtWidgets.QFrame()
+        rule.setObjectName("hexSearchRule")
+        rule.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        rule.setFixedHeight(1)
+        card_lay.addWidget(rule)
+
+        lb_repl = QtWidgets.QLabel(host._t("替换（仅等长，不增删字节）", "Replace (equal length only)"))
+        lb_repl.setObjectName("cardSubtitle")
+        self._lb_repl_caption = lb_repl
+        card_lay.addWidget(lb_repl)
+
+        repl_row = QtWidgets.QHBoxLayout()
+        repl_row.setContentsMargins(0, 0, 0, 0)
+        repl_row.setSpacing(8)
+        self.le_repl = QtWidgets.QLineEdit()
+        self.le_repl.setObjectName("hexFindInput")
+        self.le_repl.setPlaceholderText(host._t("必须与查找长度一致（不支持增删字节）", "Same length as the pattern (no insert/delete)"))
+        self.le_repl.setMinimumWidth(120)
+        repl_row.addWidget(self.le_repl, 1)
+        self.btn_replace_all = QtWidgets.QPushButton(host._t("全部替换", "Replace all"))
+        self.btn_replace_all.setObjectName("dangerBtn")
+        self.btn_replace_all.setToolTip(
+            host._t(
+                "只做等长替换，避免整体偏移漂移；替换前自动备份命中的首尾区间。",
+                "Equal-length replacement only, so offsets never shift; the hit span is backed up first.",
+            )
+        )
+        self.btn_replace_all.clicked.connect(self.on_replace_all)
+        repl_row.addWidget(self.btn_replace_all)
+        card_lay.addLayout(repl_row)
+
+        self.lb_find_status = QtWidgets.QLabel("")
+        self.lb_find_status.setObjectName("hexFindStatus")
+        self.lb_find_status.setMinimumWidth(140)
+        self.lb_find_status.setWordWrap(True)
+        card_lay.addWidget(self.lb_find_status)
+        outer.addWidget(card)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        self.btn_find_close = QtWidgets.QPushButton(host._t("关闭", "Close"))
+        self.btn_find_close.setObjectName("ghostBtn")
+        self.btn_find_close.clicked.connect(dlg.close)
+        btn_row.addWidget(self.btn_find_close)
+        outer.addLayout(btn_row)
+
+        # Establish the initial enabled state of the ignore-case box (ASCII only).
+        self._on_find_mode_changed(self.cb_find_mode.currentIndex())
+        self._search_dlg = dlg
+        return dlg
+
+    def _on_find_mode_changed(self, _idx: int) -> None:
+        self.cb_find_ignore_case.setEnabled(str(self.cb_find_mode.currentData() or "hex") == "ascii")
+        self._invalidate_find_cache()
+
+    def retranslate(self, lang_zh: bool) -> None:
+        """Re-apply every literal after a zh/en switch.
+
+        The page builds all of its text in ``__init__`` and keeps the find widgets in
+        a dialog, so neither the ``_reg_text`` registry nor ``_apply_language_to_ui``
+        reaches it: without this every label stayed in the language of the launch.
+        """
+        def t(zh: str, en: str) -> str:
+            return zh if lang_zh else en
+
+        self.lb_title.setText(t("十六进制查看器", "Hex Viewer"))
+        self._lb_mode_caption.setText(t("数据源：", "Source:"))
+        cur_mode = self.cb_mode.currentData()
+        self.cb_mode.blockSignals(True)
+        self.cb_mode.setItemText(0, t("设备分区", "Device partition"))
+        self.cb_mode.setItemText(1, t("本地文件", "Local file"))
+        idx = self.cb_mode.findData(cur_mode)
+        if idx >= 0:
+            self.cb_mode.setCurrentIndex(idx)
+        self.cb_mode.blockSignals(False)
+        self._lb_part_caption.setText(t("分区：", "Partition:"))
+        self.btn_reload_parts.setText(t("刷新分区", "Reload"))
+        self._lb_file_caption.setText(t("文件：", "File:"))
+        self.le_file.setPlaceholderText(t("选择 .bin / .img 文件", "Pick a .bin / .img file"))
+        self.btn_browse.setText(t("浏览…", "Browse…"))
+        self._lb_sector_caption.setText(t("扇区：", "Sector:"))
+        self.btn_goto.setText(t("跳转", "Go"))
+        self.btn_prev.setToolTip(t("上一扇区", "Previous sector"))
+        self.btn_next.setToolTip(t("下一扇区", "Next sector"))
+        self.btn_find_open.setText(t("查找与替换…", "Find & Replace…"))
+        self.btn_find_open.setToolTip(
+            t("在整段目标或当前扇区里查找、等长替换（Ctrl+F）", "Find and equal-length replace (Ctrl+F)")
+        )
+        self.btn_revert.setText(t("撤销修改", "Revert"))
+        self.btn_write.setText(t("写回本扇区", "Write sector"))
+        self.result_strip.retranslate(lang_zh)
+        # Status sentences are generated per action; re-render them from state.
+        self._refresh_total_label()
+        self._refresh_actions()
+
+        dlg = getattr(self, "_search_dlg", None)
+        if dlg is not None:
+            dlg.setWindowTitle(t("查找与替换", "Find and Replace"))
+            self._lb_dlg_title.setText(t("在目标中查找", "Find in target"))
+            cur = self.cb_find_mode.currentData()
+            self.cb_find_mode.blockSignals(True)
+            self.cb_find_mode.setItemText(0, t("十六进制", "Hex bytes"))
+            self.cb_find_mode.setItemText(1, t("ASCII 文本", "ASCII text"))
+            i2 = self.cb_find_mode.findData(cur)
+            if i2 >= 0:
+                self.cb_find_mode.setCurrentIndex(i2)
+            self.cb_find_mode.blockSignals(False)
+            cur = self.cb_find_scope.currentData()
+            self.cb_find_scope.blockSignals(True)
+            self.cb_find_scope.setItemText(0, t("整个目标", "Whole target"))
+            self.cb_find_scope.setItemText(1, t("当前扇区", "This sector"))
+            i3 = self.cb_find_scope.findData(cur)
+            if i3 >= 0:
+                self.cb_find_scope.setCurrentIndex(i3)
+            self.cb_find_scope.blockSignals(False)
+            self.cb_find_ignore_case.setText(t("忽略大小写", "Ignore case"))
+            self.cb_find_ignore_case.setToolTip(t("仅 ASCII 文本模式生效。", "Applies to ASCII text mode only."))
+            self.le_find.setPlaceholderText(t("查找：DE AD BE EF 或 0xDE,0xAD", "Find: DE AD BE EF or 0xDE,0xAD"))
+            self.btn_find_prev.setText(t("上一个", "Previous"))
+            self.btn_find_next.setText(t("下一个", "Next"))
+            self.btn_find_all.setText(t("全部匹配", "Find all"))
+            self._lb_repl_caption.setText(t("替换（仅等长，不增删字节）", "Replace (equal length only)"))
+            self.le_repl.setPlaceholderText(
+                t("必须与查找长度一致（不支持增删字节）", "Same length as the pattern (no insert/delete)")
+            )
+            self.btn_replace_all.setText(t("全部替换", "Replace all"))
+            self.btn_replace_all.setToolTip(
+                t(
+                    "只做等长替换，避免整体偏移漂移；替换前自动备份命中的首尾区间。",
+                    "Equal-length replacement only, so offsets never shift; the hit span is backed up first.",
+                )
+            )
+            self.btn_find_close.setText(t("关闭", "Close"))
+
+    def _set_find_status(self, text: str, tone: str = "idle") -> None:
+        lb = getattr(self, "lb_find_status", None)
+        if lb is None:
+            return
+        lb.setText(text)
+        lb.setProperty("tone", tone)
+        st = lb.style()
+        if st is not None:
+            st.unpolish(lb)
+            st.polish(lb)
+        # Mirror into the result zone under the grid: the outcome has to survive
+        # closing the find dialog, and the strip's summary label has an Ignored width
+        # policy so this text can never widen the page.
+        strip = getattr(self, "result_strip", None)
+        if strip is not None:
+            strip.show_message(text, tone)
+
+    def _sync_result_strip(self, *, active: Optional[int] = None) -> None:
+        """Render the current hit list as result cards under the grid."""
+        strip = getattr(self, "result_strip", None)
+        if strip is None:
+            return
+        if not self._find_hits:
+            strip.clear_results()
+            return
+        strip.set_hits(
+            self._find_hits,
+            self._find_pattern,
+            active=self._find_active if active is None else active,
+            read_sector=self._read_sector_for_results,
+        )
+
+    def _log_find(self, needle: bytes, count: int) -> None:
+        """Record a search in the operation log, not only in the page chrome.
+
+        The log is the审计 trail operators paste into a ticket; a search that only
+        lived in a card band left no trace of what was looked for.
+        """
+        host = self._host
+        scope = (
+            host._t("当前扇区", "this sector")
+            if self._find_scope() == "sector"
+            else host._t("整个目标", "the whole target")
+        )
+        label = self._target_label() or host._t("未选择目标", "no target")
+        try:
+            shown = needle.decode("ascii") if all(32 <= ch < 127 for ch in needle) else needle.hex(" ").upper()
+        except Exception:
+            shown = needle.hex(" ").upper()
+        if count:
+            host.append_log(
+                host._t(
+                    f"十六进制查找：{label} · {scope} · 「{shown}」命中 {count} 处",
+                    f"Hex search: {label} · {scope} · '{shown}' matched {count} time(s)",
+                )
+            )
+        else:
+            host.append_log(
+                host._t(
+                    f"十六进制查找：{label} · {scope} · 「{shown}」无匹配",
+                    f"Hex search: {label} · {scope} · '{shown}' not found",
+                )
+            )
+
+    def _read_sector_for_results(self, sector: int) -> bytes:
+        """Read one sector for a result card; failures degrade to an empty card."""
+        total = self._target_total_bytes()
+        rel = int(sector) * DISK_SECTOR_SIZE
+        if rel < 0 or rel >= total:
+            return b""
+        length = min(len(self._find_pattern) or DISK_SECTOR_SIZE, total - rel)
+        try:
+            return self._read_target_range(rel, max(length, 1))
+        except Exception:
+            return b""
+
+    def _invalidate_find_cache(self) -> None:
+        """Drop cached hits: they belong to a pattern/scope that is no longer active."""
+        self._find_hits = []
+        self._find_active = -1
+        self._find_pattern = b""
+        self._find_seq += 1
+        self._search_busy = False
+        if hasattr(self, "grid"):
+            self.grid.clear_matches()
+        self._set_find_status("", "idle")
+
+    def _find_scope(self) -> str:
+        return str(self.cb_find_scope.currentData() or "target")
+
+    def _current_pattern(self) -> Optional[bytes]:
+        """Parse the keyword box for the active mode; None when invalid/empty."""
+        mode = str(self.cb_find_mode.currentData() or "hex")
+        raw = self.le_find.text() if hasattr(self, "le_find") else ""
+        if mode == "ascii":
+            pat = parse_ascii_pattern(raw)
+            return pat or None
+        return parse_hex_pattern(raw)
+
+    def _replacement_bytes(self) -> Optional[bytes]:
+        mode = str(self.cb_find_mode.currentData() or "hex")
+        raw = self.le_repl.text() if hasattr(self, "le_repl") else ""
+        if mode == "ascii":
+            return parse_ascii_pattern(raw)
+        return parse_hex_pattern(raw)
+
+    def _read_target_range(self, start: int, length: int) -> bytes:
+        """Read target-relative bytes (partition or local file).
+
+        A raw Windows device (``\\\\.\\PhysicalDriveN``) only accepts reads whose
+        offset and length are whole 512-byte sectors; anything else fails with
+        ``OSError: [Errno 22] Invalid argument``. That is exactly what happened when
+        「整个目标」search streamed 4 MB + ``len(needle) - 1`` bytes per block for the
+        overlap — 15-byte ASCII patterns made every block misaligned and the scan
+        died on the first read.
+
+        File mode keeps byte-exact reads (a local file allows them). Device mode
+        rounds the request out to sector boundaries and then trims the extra bytes,
+        so callers still get exactly ``length`` bytes starting at ``start``.
+        """
+        total = self._target_total_bytes()
+        if start < 0 or length <= 0 or start >= total:
+            return b""
+        length = min(length, total - start)
+        if self._mode == HEX_MODE_FILE:
+            path = self._file_path
+            offset = start
+            aligned = False
+        else:
+            d = self._disk()
+            if d is None:
+                raise IOError(self._host._t("设备已离线", "Device is offline"))
+            path = _disk_backend_path(d.number)
+            try:
+                part_start = int((self._part or {}).get("start_offset_bytes", 0) or 0)
+            except (TypeError, ValueError):
+                part_start = 0
+            offset = part_start + start
+            aligned = True
+        if not aligned:
+            with open(path, "rb", buffering=0) as f:
+                f.seek(offset)
+                return f.read(length)
+
+        sector = DISK_SECTOR_SIZE
+        head_skip = offset % sector
+        aligned_offset = offset - head_skip
+        # Round the tail up so the device sees a whole number of sectors; the
+        # partition's own size still caps the request so a scan never runs past it.
+        head_room = part_start + total - aligned_offset
+        want = head_skip + length
+        aligned_len = ((want + sector - 1) // sector) * sector
+        if head_room > 0:
+            aligned_len = min(aligned_len, ((head_room + sector - 1) // sector) * sector)
+        with open(path, "rb", buffering=0) as f:
+            f.seek(aligned_offset)
+            raw = f.read(aligned_len)
+        if not raw:
+            return b""
+        return raw[head_skip:head_skip + length]
+
+    def _scan_target_hits(self, needle: bytes, ignore_case: bool, start: int, seq: int) -> List[int]:
+        """Stream the whole target searching ``needle``; returns relative offsets.
+
+        Block overlap matters: a pattern straddling a 4 MB boundary must still be
+        found, so each block re-reads ``len(needle) - 1`` bytes of the previous one.
+        """
+        total = self._target_total_bytes()
+        block = 4 * 1024 * 1024
+        overlap = max(0, len(needle) - 1)
+        hits: List[int] = []
+        pos = max(0, start)
+        while pos < total:
+            if seq != self._find_seq:
+                return []  # superseded by a newer search / target change
+            want = min(block + overlap, total - pos)
+            chunk = self._read_target_range(pos, want)
+            if not chunk:
+                break
+            # Only accept hits that *start* before the next block's first byte: the
+            # trailing overlap exists to catch boundary-straddling patterns, and its
+            # hits are reported again by the next block.
+            for off in find_all_offsets(chunk, needle, ignore_case=ignore_case):
+                if off < block:
+                    hits.append(pos + off)
+            if len(chunk) < block:
+                break
+            pos += block
+        return hits
+
+    # ---- find ---------------------------------------------------------
+    def _ensure_hits(self, needle: bytes, ignore_case: bool, done) -> None:
+        """Resolve the hit list for the current pattern/scope, then call ``done(hits)``.
+
+        A whole-target scan can take a while on a large partition, so it runs on the
+        host's worker thread and the UI keeps painting; a sector-scope scan is a
+        single in-memory sweep and finishes inline.
+        """
+        cached = (
+            self._find_pattern == needle
+            and self._find_pattern_ci == ignore_case
+            and bool(self._find_hits)
+        )
+        if cached:
+            done(list(self._find_hits))
+            return
+        if self._search_busy:
+            return
+        self._find_pattern = needle
+        self._find_pattern_ci = ignore_case
+        if self._find_scope() == "sector":
+            base = self._sector * DISK_SECTOR_SIZE
+            hits = [base + off for off in find_all_offsets(self._sector_data, needle, ignore_case=ignore_case)]
+            self._find_hits = hits
+            self._find_active = -1
+            done(list(hits))
+            return
+        self._find_seq += 1
+        seq = self._find_seq
+        self._search_busy = True
+        self._set_find_status(self._host._t("正在扫描整个目标…", "Scanning the whole target…"), "busy")
+
+        def _work():
+            return self._scan_target_hits(needle, ignore_case, 0, seq)
+
+        def _finish(res, err, _th=None):
+            self._search_busy = False
+            if seq != self._find_seq:
+                return
+            if err is not None:
+                self._set_find_status(self._host._t(f"扫描失败：{err}", f"Scan failed: {err}"), "warn")
+                return
+            hits = list(res or [])
+            self._find_hits = hits
+            self._find_active = -1
+            done(hits)
+
+        self._host._run_in_thread(_work, _finish)
+
+    def on_find_all(self) -> None:
+        needle = self._current_pattern()
+        if not needle:
+            self._set_find_status(self._host._t("请输入有效的查找内容", "Enter a valid pattern"), "warn")
+            return
+        ignore_case = self._pattern_ignore_case()
+        self._find_hits = []
+        self._find_pattern = b""
+
+        def _done(hits: List[int]) -> None:
+            if not hits:
+                self.grid.clear_matches()
+                # Stale cards from the previous pattern would otherwise sit under a
+                #「无匹配」status line.
+                self.result_strip.clear_cards()
+                self._set_find_status(self._host._t("无匹配", "No match"), "warn")
+                self._log_find(needle, 0)
+                return
+            self._find_hits = hits
+            self._find_active = self._hit_index_at_or_after(hits, self._sector * DISK_SECTOR_SIZE)
+            self._apply_hits_to_grid()
+            self._sync_result_strip()
+            self._log_find(needle, len(hits))
+            first = hits[self._find_active] if 0 <= self._find_active < len(hits) else hits[0]
+            self._set_find_status(
+                self._host._t(
+                    f"匹配 {len(hits)} 处 · 首个偏移 0x{first:08X}",
+                    f"{len(hits)} match(es) · first at 0x{first:08X}",
+                ),
+                "ok",
+            )
+
+        self._ensure_hits(needle, ignore_case, _done)
+
+    def on_find_next(self) -> None:
+        self._find_step(+1)
+
+    def on_find_prev(self) -> None:
+        self._find_step(-1)
+
+    def _find_step(self, step: int) -> None:
+        needle = self._current_pattern()
+        if not needle:
+            self._set_find_status(self._host._t("请输入有效的查找内容", "Enter a valid pattern"), "warn")
+            return
+        ignore_case = self._pattern_ignore_case()
+
+        def _done(hits: List[int]) -> None:
+            if not hits:
+                self.grid.clear_matches()
+                self.result_strip.clear_cards()
+                self._set_find_status(self._host._t("无匹配", "No match"), "warn")
+                return
+            idx = self._find_active + step
+            if idx < 0 or idx >= len(hits):
+                # Wrap around: "next" after the last hit returns to the first one.
+                idx = 0 if step > 0 else len(hits) - 1
+            self._find_hits = hits
+            self._goto_hit(idx)
+
+        self._ensure_hits(needle, ignore_case, _done)
+
+    @staticmethod
+    def _hit_index_at_or_after(hits: List[int], pos: int) -> int:
+        for i, off in enumerate(hits):
+            if off >= pos:
+                return i
+        return 0
+
+    def _pattern_ignore_case(self) -> bool:
+        if str(self.cb_find_mode.currentData() or "hex") != "ascii":
+            return False
+        return bool(self.cb_find_ignore_case.isChecked())
+
+    def _goto_hit(self, idx: int, *, log: bool = True) -> None:
+        if not (0 <= idx < len(self._find_hits)):
+            return
+        self._find_active = idx
+        off = self._find_hits[idx]
+        sector = off // DISK_SECTOR_SIZE
+        if sector != self._sector:
+            self.goto_sector(sector)  # reloads and then re-applies highlights
+        else:
+            self._apply_hits_to_grid()
+        strip = getattr(self, "result_strip", None)
+        if strip is not None:
+            strip.set_active(idx)
+        # Deferred: a sector switch rebuilds the grid geometry, and scrolling before
+        # that lands would use the previous sector's scrollbar range. The splitter is
+        # the timer's context object, so the callback is dropped if this page is torn
+        # down first instead of touching a deleted C++ widget.
+        QtCore.QTimer.singleShot(0, self, lambda o=off: self._scroll_grid_to_offset(o))
+        self._set_find_status(
+            self._host._t(
+                f"第 {idx + 1}/{len(self._find_hits)} 处 · 偏移 0x{off:08X} · 扇区 {sector}",
+                f"{idx + 1}/{len(self._find_hits)} · offset 0x{off:08X} · sector {sector}",
+            ),
+            "ok",
+        )
+        if log:
+            self._host.append_log(
+                self._host._t(
+                    f"十六进制跳转到第 {idx + 1}/{len(self._find_hits)} 处：偏移 0x{off:08X}（扇区 {sector}）",
+                    f"Hex jump to hit {idx + 1}/{len(self._find_hits)}: offset 0x{off:08X} (sector {sector})",
+                )
+            )
+
+    def _apply_hits_to_grid(self) -> None:
+        """Project the target-relative hits of the visible sector onto the grid."""
+        grid = getattr(self, "grid", None)
+        if grid is None:
+            return
+        if not self._find_hits or not self._sector_data:
+            grid.clear_matches()
+            return
+        base = self._sector * DISK_SECTOR_SIZE
+        plen = max(1, len(self._find_pattern))
+        spans: List[Tuple[int, int]] = []
+        active = None
+        for n, off in enumerate(self._find_hits):
+            if off < base or off >= base + len(self._sector_data):
+                continue
+            start = off - base
+            spans.append((start, min(len(self._sector_data), start + plen)))
+            if n == self._find_active:
+                active = len(spans) - 1
+        grid.set_matches(spans, active)
+
+    def _scroll_grid_to_offset(self, off: int) -> None:
+        """Scroll the grid so the byte at target-relative ``off`` is on screen.
+
+        Switching to the hit's sector was only half the jump: one sector is 32 rows
+        in a ~380px viewport, so the matched row often sat below the fold and the
+        operator saw the offset label change while the bytes stayed put.
+        """
+        grid = getattr(self, "grid", None)
+        scroll = getattr(self, "grid_scroll", None)
+        if grid is None or scroll is None:
+            return
+        base = self._sector * DISK_SECTOR_SIZE
+        inner = int(off) - base
+        if inner < 0 or inner >= max(1, len(self._sector_data)):
+            return
+        row = inner // HEX_BYTES_PER_ROW
+        top = grid._grid_top() + row * grid.ROW_H
+        # Centre the row when possible: it is the one row the operator is looking for,
+        # and a hit pinned to the very last pixel of the viewport is easy to miss.
+        vp_h = max(1, scroll.viewport().height())
+        want = max(0, top + grid.ROW_H // 2 - vp_h // 2)
+        bar = scroll.verticalScrollBar()
+        bar.setValue(min(bar.maximum(), max(bar.minimum(), want)))
+
+    # ---- replace ------------------------------------------------------
+    def on_replace_all(self) -> None:
+        host = self._host
+        needle = self._current_pattern()
+        if not needle:
+            self._set_find_status(host._t("请输入有效的查找内容", "Enter a valid pattern"), "warn")
+            return
+        repl = self._replacement_bytes()
+        if repl is None:
+            self._set_find_status(host._t("替换内容无效", "Invalid replacement"), "warn")
+            return
+        if len(repl) != len(needle):
+            QtWidgets.QMessageBox.warning(
+                host,
+                host._t("长度不一致", "Length Mismatch"),
+                host._t(
+                    f"替换长度必须与查找长度一致（查找 {len(needle)} 字节，替换 {len(repl)} 字节）。\n"
+                    "仅支持等长替换，避免后续数据整体偏移。",
+                    f"Replacement must match the pattern length (pattern {len(needle)} bytes, replacement {len(repl)} bytes).\n"
+                    "Only equal-length replacement is allowed so later data never shifts.",
+                ),
+            )
+            return
+        if not self._has_target():
+            return
+        if host._task_running_now():
+            QtWidgets.QMessageBox.warning(
+                host,
+                host._t("提示", "Notice"),
+                host._t("有任务正在运行，请先等待或中止后再替换。", "A task is running; wait or abort before replacing."),
+            )
+            return
+        if self.grid.is_modified():
+            QtWidgets.QMessageBox.warning(
+                host,
+                host._t("提示", "Notice"),
+                host._t(
+                    "当前扇区有未写回的修改，请先写回或撤销后再执行全部替换。",
+                    "The current sector has unsaved edits; write or revert them before replacing.",
+                ),
+            )
+            return
+        ignore_case = self._pattern_ignore_case()
+
+        def _done(hits: List[int]) -> None:
+            if not hits:
+                self._set_find_status(host._t("无匹配，未做修改", "No match; nothing changed"), "warn")
+                return
+            self._do_replace_all(needle, repl, hits, ignore_case)
+
+        self._ensure_hits(needle, ignore_case, _done)
+
+    def _do_replace_all(self, needle: bytes, repl: bytes, hits: List[int], ignore_case: bool) -> None:
+        host = self._host
+        span = hex_span_for_offsets(hits, len(needle))
+        if span is None:
+            return
+        span_start, span_end = span
+        span_len = span_end - span_start
+        is_file = self._mode == HEX_MODE_FILE
+        label = self._target_label() or (self._file_path if is_file else "")
+        sectors = len({off // DISK_SECTOR_SIZE for off in hits})
+
+        if not is_file and not host._ensure_feature_or_warn(
+            LICENSE_FEATURE_HEX_WRITE, host._t("全部替换", "Replace all"), "Replace all"
+        ):
+            return
+
+        if is_file:
+            target_desc_zh = f"文件：{self._file_path}"
+            target_desc_en = f"File: {self._file_path}"
+        else:
+            d = self._disk()
+            if d is None:
+                return
+            target_desc_zh = f"磁盘：PhysicalDrive {d.number}\n分区：{label}"
+            target_desc_en = f"Disk: PhysicalDrive {d.number}\nPartition: {label}"
+
+        if not host._confirm_action(
+            title_zh="确认全部替换",
+            title_en="Confirm Replace All",
+            body_zh=(
+                f"{target_desc_zh}\n"
+                f"命中：{len(hits)} 处，涉及 {sectors} 个扇区\n"
+                f"写入区间：0x{span_start:08X} – 0x{span_end:08X}（{fmt_size(span_len)}）\n"
+                f"查找：{needle.hex(' ').upper()}\n"
+                f"替换：{repl.hex(' ').upper()}\n\n"
+                "仅做等长替换；写入前自动备份整个区间的原始数据，写入后回读校验。"
+            ),
+            body_en=(
+                f"{target_desc_en}\n"
+                f"Hits: {len(hits)} across {sectors} sector(s)\n"
+                f"Write span: 0x{span_start:08X} – 0x{span_end:08X} ({fmt_size(span_len)})\n"
+                f"Find: {needle.hex(' ').upper()}\n"
+                f"Replace: {repl.hex(' ').upper()}\n\n"
+                "Equal-length replacement only; the whole span is backed up first and read back after writing."
+            ),
+            ok_zh="替换", ok_en="Replace", danger=True,
+        ):
+            return
+
+        try:
+            original = self._read_target_range(span_start, span_len)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(host, host._t("读取失败", "Read Failed"), str(e))
+            return
+        if len(original) != span_len:
+            QtWidgets.QMessageBox.critical(
+                host,
+                host._t("读取失败", "Read Failed"),
+                host._t(
+                    f"区间读取不完整（期望 {span_len} 字节，实际 {len(original)}）。",
+                    f"Short read on the span (expected {span_len} bytes, got {len(original)}).",
+                ),
+            )
+            return
+
+        local_hits = [off - span_start for off in hits]
+        new_data, done_count = replace_at_offsets(original, local_hits, needle, repl)
+        if done_count == 0:
+            self._set_find_status(host._t("没有可替换的命中", "No replaceable hits"), "warn")
+            return
+
+        backup_dir = os.path.join(host._backup_dir(), "hex_backup")
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(host, host._t("备份失败", "Backup Failed"), str(e))
+            return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe = re.sub(r"[^0-9A-Za-z._-]+", "_", label or "target") or "target"
+        backup_path = os.path.join(backup_dir, f"{safe}_span_{span_start:x}_{ts}.bin")
+        tmp_path = backup_path + ".new.bin"
+        try:
+            with open(backup_path, "wb") as f:
+                f.write(original)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(host, host._t("备份失败", "Backup Failed"), str(e))
+            return
+        host.append_log(
+            host._t(
+                f"全部替换：{label} 区间 0x{span_start:08X} 备份 -> {backup_path}",
+                f"Replace all: {label} span 0x{span_start:08X} backed up -> {backup_path}",
+            )
+        )
+
+        if not self._write_target_span(span_start, new_data, backup_path, tmp_path):
+            return
+
+        # Read back the whole span and compare, so a silent partial write is caught here
+        # rather than on the next boot.
+        try:
+            check = self._read_target_range(span_start, span_len)
+        except Exception as e:
+            check = b""
+            host.append_log(host._t(f"回读失败：{e}", f"Read-back failed: {e}"))
+        if check != new_data:
+            QtWidgets.QMessageBox.warning(
+                host,
+                host._t("回读不一致", "Read-back Mismatch"),
+                host._t(
+                    f"写入已执行，但回读内容与预期不一致。\n原始数据备份：\n{backup_path}",
+                    f"The write ran but the read-back does not match.\nOriginal backup:\n{backup_path}",
+                ),
+            )
+            host.append_log(
+                host._t(
+                    f"{label} 全部替换回读不一致，可用备份恢复：{backup_path}",
+                    f"{label} replace-all read-back mismatch; restore from {backup_path}",
+                )
+            )
+            self.reload_sector()
+            return
+
+        host.append_log(
+            host._t(
+                f"{label} 全部替换完成：{done_count} 处，回读校验通过。",
+                f"{label} replace-all done: {done_count} hit(s), read-back verified.",
+            )
+        )
+        # Rescan so the operator sees the new state instead of stale highlights.
+        self._find_hits = []
+        self._find_active = -1
+        self._find_seq += 1
+        self.reload_sector()
+        self._set_find_status(
+            host._t(f"已替换 {done_count} 处", f"Replaced {done_count} hit(s)"), "ok"
+        )
+
+    def _write_target_span(self, start: int, new_data: bytes, backup_path: str, tmp_path: str) -> bool:
+        """Write ``new_data`` at target-relative ``start`` (partition via gpt_tool, file direct)."""
+        host = self._host
+        if self._mode == HEX_MODE_FILE:
+            try:
+                with open(self._file_path, "r+b") as f:
+                    f.seek(start)
+                    f.write(new_data)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception as e:
+                host.append_log(
+                    host._t(
+                        f"文件写回失败：{e}；可用备份恢复：{backup_path}",
+                        f"File write failed: {e}; restore from {backup_path}",
+                    )
+                )
+                QtWidgets.QMessageBox.critical(
+                    host,
+                    host._t("写回失败", "Write Failed"),
+                    host._t(
+                        f"写回失败：{e}\n原始数据已备份到：\n{backup_path}",
+                        f"Write failed: {e}\nOriginal bytes backed up to:\n{backup_path}",
+                    ),
+                )
+                return False
+            return True
+
+        d = self._disk()
+        if d is None:
+            return False
+        name = str((self._part or {}).get("name") or "")
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(new_data)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(host, host._t("写入准备失败", "Prepare Failed"), str(e))
+            return False
+        if name:
+            cmd = [
+                sys.executable, os.path.join(TOOLS_DIR, "gpt_tool.py"), "write",
+                "--disk", str(d.number), "--name", name,
+                "--rel-offset", str(start), "--size", str(len(new_data)),
+                "--in", tmp_path, "--progress", "--speed-mode", host._selected_speed_mode(),
+                "--no-align-sector", "--verify", "--i-know-what-im-doing",
+            ]
+        else:
+            part_start = 0
+            try:
+                part_start = int((self._part or {}).get("start_offset_bytes", 0) or 0)
+            except (TypeError, ValueError):
+                part_start = 0
+            cmd = [
+                sys.executable, os.path.join(TOOLS_DIR, "gpt_tool.py"), "write",
+                "--disk", str(d.number), "--offset", str(part_start + start), "--size", str(len(new_data)),
+                "--in", tmp_path, "--progress", "--speed-mode", host._selected_speed_mode(),
+                "--no-align-sector", "--verify", "--i-know-what-im-doing",
+            ]
+        rc = host._run_cmd_with_progress(cmd, timeout_sec=1800)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        if rc != 0:
+            host.append_log(
+                host._t(
+                    f"全部替换写入失败，exit_code={rc}；可用备份恢复：{backup_path}",
+                    f"Replace-all write failed, exit_code={rc}; restore from {backup_path}",
+                )
+            )
+            QtWidgets.QMessageBox.critical(
+                host,
+                host._t("写回失败", "Write Failed"),
+                host._t(
+                    f"写入失败（exit={rc}）。\n原始数据已备份到：\n{backup_path}",
+                    f"Write failed (exit={rc}).\nOriginal bytes backed up to:\n{backup_path}",
+                ),
+            )
+            return False
+        return True
+
+    # ---- helpers ------------------------------------------------------
+    def _disk(self):
+        return self._host.current_disk()
+
+    def _target_total_bytes(self) -> int:
+        """Total byte length of the current target (0 when nothing usable)."""
+        if self._mode == HEX_MODE_FILE:
+            if not self._file_path:
+                return 0
+            try:
+                return max(0, int(os.path.getsize(self._file_path)))
+            except OSError:
+                return 0
+        if self._part is None:
+            return 0
+        try:
+            return max(0, int(self._part.get("size_bytes", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _target_total_sectors(self) -> int:
+        total = self._target_total_bytes()
+        return (total + DISK_SECTOR_SIZE - 1) // DISK_SECTOR_SIZE if total > 0 else 0
+
+    def _target_label(self) -> str:
+        if self._mode == HEX_MODE_FILE:
+            return os.path.basename(self._file_path) if self._file_path else ""
+        if self._part is None:
+            return ""
+        return str(self._part.get("name") or "")
+
+    def _absolute_offset(self) -> int:
+        """Byte offset of the current sector inside the underlying device/file."""
+        rel = self._sector * DISK_SECTOR_SIZE
+        if self._mode == HEX_MODE_FILE:
+            return rel
+        if self._part is None:
+            return 0
+        try:
+            return int(self._part.get("start_offset_bytes", 0) or 0) + rel
+        except (TypeError, ValueError):
+            return rel
+
+    def _has_target(self) -> bool:
+        if self._mode == HEX_MODE_FILE:
+            return bool(self._file_path) and self._target_total_bytes() > 0
+        return self._part is not None and self._target_total_bytes() > 0
+
+    def _hex_write_allowed(self) -> bool:
+        """Device writes need the hex write bit; a local image file needs none.
+
+        Deliberately not requiring hex_read as well: existing licenses are
+        snapshots that predate the hex bits, so pairing them would silently
+        revoke writing for every current user. hex_read is granted alongside
+        hex_write in the admin templates instead.
+        """
+        if self._mode == HEX_MODE_FILE:
+            return True
+        return bool(self._host._license_allows(LICENSE_FEATURE_HEX_WRITE))
+
+    def _hex_read_hint(self) -> str:
+        """Advisory only: never blocks browsing, which worked without a license bit."""
+        if self._mode == HEX_MODE_FILE:
+            return ""
+        host = self._host
+        if host._has_feature(LICENSE_FEATURE_HEX_READ) or not host._auth_access_token:
+            return ""
+        return host._t(
+            "当前授权未包含十六进制读取功能位（hex_read），请联系管理员开通。",
+            "This license has no hex read feature (hex_read); contact your administrator.",
+        )
+
+    def _refresh_actions(self) -> None:
+        has_target = self._has_target()
+        has_data = bool(self._sector_data)
+        modified = self.grid.is_modified()
+        can_write = self._hex_write_allowed()
+        self.btn_goto.setEnabled(has_target)
+        self.btn_prev.setEnabled(has_target and self._sector > 0)
+        self.btn_next.setEnabled(has_target and self._sector + 1 < self._target_total_sectors())
+        self.le_sector.setEnabled(has_target)
+        self.cb_mode.setEnabled(True)
+        self.cb_partition.setEnabled(self._mode == HEX_MODE_PARTITION)
+        self.btn_reload_parts.setEnabled(self._mode == HEX_MODE_PARTITION)
+        self.le_file.setEnabled(self._mode == HEX_MODE_FILE)
+        self.btn_browse.setEnabled(self._mode == HEX_MODE_FILE)
+        self.btn_revert.setEnabled(modified)
+        self.btn_write.setEnabled(has_target and has_data and modified and can_write)
+        for btn in (getattr(self, "btn_find_next", None), getattr(self, "btn_find_prev", None),
+                    getattr(self, "btn_find_all", None), getattr(self, "btn_replace_all", None)):
+            if btn is not None:
+                btn.setEnabled(has_target)
+        if getattr(self, "btn_replace_all", None) is not None:
+            self.btn_replace_all.setEnabled(has_target and can_write)
+        if hasattr(self, "btn_find_open"):
+            self.btn_find_open.setEnabled(has_target)
+        n = len(self.grid.modified_offsets())
+        self.lb_diff.setText(
+            self._host._t(f"已修改 {n} 个字节", f"{n} byte(s) modified") if n else self._host._t("未修改", "No changes")
+        )
+
+    def _on_byte_edited(self, _row: int, _col: int) -> None:
+        self._refresh_actions()
+
+    def on_revert(self) -> None:
+        self.grid.set_data(self._sector_data, self._absolute_offset())
+        self._apply_hits_to_grid()
+        self._refresh_actions()
+
+    @QtCore.Slot(int)
+    def _on_mode_changed(self, _idx: int) -> None:
+        mode = str(self.cb_mode.currentData() or HEX_MODE_PARTITION)
+        self._mode = mode
+        self.target_stack.setCurrentIndex(0 if mode == HEX_MODE_PARTITION else 1)
+        self._sector = 0
+        self.le_sector.setText("0")
+        self._sector_data = b""
+        self.grid.set_data(b"", 0)
+        self._invalidate_find_cache()
+        self._refresh_total_label()
+        if mode == HEX_MODE_PARTITION:
+            self._sync_partition_selection()
+        self.reload_sector()
+
+    @QtCore.Slot()
+    def on_browse_file(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            self._host._t("选择镜像或二进制文件", "Select an image or binary file"),
+            self._host._memory_io_dir(),
+            self._host._t("镜像/二进制 (*.bin *.img *.raw *.dd);;所有文件 (*.*)", "Images/binaries (*.bin *.img *.raw *.dd);;All files (*.*)"),
+        )
+        if not path:
+            return
+        self.le_file.setText(path)
+        self._set_file_target(path)
+
+    @QtCore.Slot()
+    def _on_file_path_edited(self) -> None:
+        self._set_file_target(str(self.le_file.text() or "").strip())
+
+    def _set_file_target(self, path: str) -> None:
+        if path and not os.path.isfile(path):
+            # A bad path must clear the target; keeping the previous file loaded would
+            # let a write go to a file the operator is no longer looking at.
+            self._file_path = ""
+            self._sector = 0
+            self.le_sector.setText("0")
+            self._sector_data = b""
+            self.grid.set_data(b"", 0)
+            self._refresh_total_label()
+            self.lb_info.setText(self._host._t(f"文件不存在：{path}", f"File not found: {path}"))
+            self._host.append_log(self._host._t(f"文件不存在：{path}", f"File not found: {path}"))
+            self._refresh_actions()
+            return
+        self._file_path = path
+        self._sector = 0
+        self.le_sector.setText("0")
+        self._invalidate_find_cache()
+        self._refresh_total_label()
+        self.reload_sector()
+
+    @QtCore.Slot(int)
+    def _on_partition_changed(self, _idx: int) -> None:
+        part = self.cb_partition.currentData()
+        self._part = dict(part) if isinstance(part, dict) else None
+        self._sector = 0
+        self.le_sector.setText("0")
+        self._invalidate_find_cache()
+        self._refresh_total_label()
+        self.reload_sector()
+
+    def _refresh_total_label(self) -> None:
+        total = self._target_total_bytes()
+        if total <= 0:
+            self.lb_total.setText("")
+            return
+        label = self._target_label()
+        sectors = self._target_total_sectors()
+        if label:
+            self.lb_total.setText(
+                self._host._t(
+                    f"{label} · 共 {sectors} 扇区 / {fmt_size(total)}",
+                    f"{label} · {sectors} sector(s) / {fmt_size(total)}",
+                )
+            )
+        else:
+            self.lb_total.setText(self._host._t(f"共 {sectors} 扇区", f"{sectors} sector(s)"))
+
+    def _current_gpt(self) -> Optional[Dict[str, Any]]:
+        """GPT that matches the selected disk, or None when it is missing/stale."""
+        gpt = getattr(self._host, "_gpt", None)
+        if not gpt:
+            return None
+        d = self._disk()
+        if d is None:
+            return None
+        if self._host._gpt_disk_number_from_json(gpt) != d.number:
+            return None
+        return gpt
+
+    def _sync_partition_selection(self) -> None:
+        """Keep the partition combo pointing at the partition-page selection."""
+        if self._mode != HEX_MODE_PARTITION or self.cb_partition.count() == 0:
+            return
+        try:
+            wanted = str(self._host.selected_partition_name() or "")
+        except Exception:
+            wanted = ""
+        if not wanted:
+            return
+        for i in range(self.cb_partition.count()):
+            data = self.cb_partition.itemData(i)
+            if isinstance(data, dict) and str(data.get("name") or "") == wanted:
+                self.cb_partition.setCurrentIndex(i)
+                return
+
+    def refresh_targets(self, *, force: bool = False) -> None:
+        """Rebuild the partition list for the current disk; kick GPT detection if needed."""
+        self.cb_mode.blockSignals(True)
+        self.cb_mode.setCurrentIndex(0 if self._mode == HEX_MODE_PARTITION else 1)
+        self.cb_mode.blockSignals(False)
+        self.target_stack.setCurrentIndex(0 if self._mode == HEX_MODE_PARTITION else 1)
+
+        gpt = self._current_gpt()
+        if gpt is None:
+            d = self._disk()
+            self.cb_partition.blockSignals(True)
+            self.cb_partition.clear()
+            if d is None:
+                self.cb_partition.addItem(self._host._t("未选择设备", "No device"), None)
+            else:
+                self.cb_partition.addItem(self._host._t("正在读取分区表…", "Reading partition table…"), None)
+            self.cb_partition.blockSignals(False)
+            self._part = None
+            if d is not None and not self._host._gpt_detect_busy:
+                # Detection runs on a worker thread; poll for the result instead of
+                # blocking the UI thread on a disk read.
+                self._host._start_gpt_detect(auto=True)
+                self._gpt_poll_ticks = 0
+                self._gpt_poll.start()
+            self._refresh_total_label()
+            self._refresh_actions()
+            return
+
+        self._gpt_poll.stop()
+        parts = list(gpt.get("partitions") or [])
+        prev = self._part.get("name") if isinstance(self._part, dict) else None
+        self.cb_partition.blockSignals(True)
+        self.cb_partition.clear()
+        for p in parts:
+            name = str(p.get("name") or "")
+            label = f"#{int(p.get('index', 0)):02d} {name} · {fmt_size(int(p.get('size_bytes', 0) or 0))} @ {fmt_hex(int(p.get('start_offset_bytes', 0) or 0))}"
+            self.cb_partition.addItem(label, dict(p))
+            self.cb_partition.setItemData(self.cb_partition.count() - 1, name, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.cb_partition.blockSignals(False)
+        if not parts:
+            self.cb_partition.blockSignals(True)
+            self.cb_partition.addItem(self._host._t("该磁盘没有可用的 GPT 分区", "No usable GPT partition on this disk"), None)
+            self.cb_partition.blockSignals(False)
+            self._part = None
+            self._sector_data = b""
+            self.grid.set_data(b"", 0)
+            if force:
+                self.lb_info.setText(
+                    self._host._t("请先在「分区操作」页检测 GPT 分区。", "Detect GPT partitions on the Partition Ops page first.")
+                )
+            self._refresh_total_label()
+            self._refresh_actions()
+            return
+
+        want = prev or ""
+        if not want:
+            try:
+                want = str(self._host.selected_partition_name() or "")
+            except Exception:
+                want = ""
+        idx = -1
+        if want:
+            for i in range(self.cb_partition.count()):
+                data = self.cb_partition.itemData(i)
+                if isinstance(data, dict) and str(data.get("name") or "") == want:
+                    idx = i
+                    break
+        if idx < 0:
+            idx = 0
+        self.cb_partition.setCurrentIndex(idx)
+        self._part = dict(self.cb_partition.itemData(idx) or {})
+        self._refresh_total_label()
+        self.reload_sector()
+
+    @QtCore.Slot()
+    def _on_gpt_poll(self) -> None:
+        self._gpt_poll_ticks += 1
+        if self._current_gpt() is not None:
+            self._gpt_poll.stop()
+            self.refresh_targets()
+            return
+        if self._gpt_poll_ticks >= HEX_GPT_POLL_MAX:
+            self._gpt_poll.stop()
+            self.cb_partition.blockSignals(True)
+            self.cb_partition.clear()
+            self.cb_partition.addItem(
+                self._host._t("未读到分区表，请到「分区操作」页点检测 GPT", "No partition table; detect GPT on the Partition Ops page"),
+                None,
+            )
+            self.cb_partition.blockSignals(False)
+            self.lb_info.setText(
+                self._host._t(
+                    "当前磁盘的分区表尚未识别，无法按分区查看十六进制。",
+                    "This disk's partition table is not available, so partition hex view is unavailable.",
+                )
+            )
+            self._refresh_actions()
+
+    # ---- read ---------------------------------------------------------
+    def goto_sector(self, sector: int) -> None:
+        total_sectors = self._target_total_sectors()
+        val = max(0, int(sector))
+        if total_sectors > 0:
+            val = min(val, total_sectors - 1)
+        self._sector = val
+        self.le_sector.setText(str(self._sector))
+        self.reload_sector()
+
+    def on_goto(self) -> None:
+        raw = (self.le_sector.text() or "").strip()
+        try:
+            val = int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+        except Exception:
+            self._host.append_log(self._host._t(f"扇区号无效：{raw}", f"Invalid sector: {raw}"))
+            return
+        self.goto_sector(val)
+
+    def reload_sector(self) -> None:
+        if not self._has_target():
+            self._sector_data = b""
+            self.grid.set_data(b"", 0)
+            if self._mode == HEX_MODE_FILE:
+                msg_zh = "请选择要查看的本地文件。" if not self._file_path else "文件为空或不可读。"
+                msg_en = "Pick a local file to inspect." if not self._file_path else "File is empty or unreadable."
+            else:
+                msg_zh = "请先选择设备分区。" if self._part is None else "该分区大小不可用。"
+                msg_en = "Select a device partition first." if self._part is None else "Partition size is unavailable."
+            self.lb_info.setText(self._host._t(msg_zh, msg_en))
+            self._refresh_actions()
+            return
+
+        total_bytes = self._target_total_bytes()
+        rel = self._sector * DISK_SECTOR_SIZE
+        if rel >= total_bytes and total_bytes > 0:
+            # Clamp rather than error: the target may have been reloaded smaller.
+            self._sector = max(0, (total_bytes - 1) // DISK_SECTOR_SIZE)
+            rel = self._sector * DISK_SECTOR_SIZE
+            self.le_sector.setText(str(self._sector))
+        length = min(DISK_SECTOR_SIZE, max(0, total_bytes - rel))
+        offset = self._absolute_offset()
+        try:
+            # Route through the shared reader so raw-device alignment is handled in
+            # one place: a partition starting mid-sector would otherwise seek to an
+            # unaligned offset and fail with EINVAL.
+            data = self._read_target_range(rel, length)
+        except Exception as e:
+            self._sector_data = b""
+            self.grid.set_data(b"", offset)
+            self.lb_info.setText(self._host._t(f"读取失败：{e}", f"Read failed: {e}"))
+            self._host.append_log(self._host._t(f"十六进制读取失败：{e}", f"Hex read failed: {e}"))
+            self._refresh_actions()
+            return
+        self._sector_data = data
+        self.grid.set_data(data, offset)
+        self._fit_grid_to_viewport()
+        total_sectors = max(1, (total_bytes + DISK_SECTOR_SIZE - 1) // DISK_SECTOR_SIZE)
+        label = self._target_label()
+        self.lb_info.setText(
+            self._host._t(
+                f"{label} · 扇区 {self._sector}/{total_sectors - 1} · 绝对偏移 0x{offset:08X} · {len(data)} 字节",
+                f"{label} · sector {self._sector}/{total_sectors - 1} · absolute offset 0x{offset:08X} · {len(data)} bytes",
+            )
+        )
+        hint = self._hex_read_hint()
+        self.lb_info.setToolTip(hint)
+        self._apply_hits_to_grid()
+        self._refresh_actions()
+
+    def _fit_grid_to_viewport(self) -> None:
+        """Stretch the grid to the scroll viewport width so there is no dead gutter.
+
+        Height stays at the grid's own sizeHint (32 rows for one sector) and the
+        scroll area provides the bars; only the width needs to follow the viewport.
+        """
+        vp = self.grid_scroll.viewport()
+        if vp is None:
+            return
+        hint = self.grid.sizeHint()
+        width = max(hint.width(), vp.width())
+        if self.grid.width() != width or self.grid.height() != hint.height():
+            self.grid.resize(width, hint.height())
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit_grid_to_viewport()
+
+    # ---- write --------------------------------------------------------
+    def _hex_backup_paths(self, prefix: str) -> Tuple[str, str]:
+        backup_dir = os.path.join(self._host._backup_dir(), "hex_backup")
+        os.makedirs(backup_dir, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe = re.sub(r"[^0-9A-Za-z._-]+", "_", prefix) or "target"
+        backup_path = os.path.join(backup_dir, f"{safe}_s{self._sector}_{ts}.bin")
+        tmp_path = os.path.join(backup_dir, f"{safe}_s{self._sector}_{ts}.new.bin")
+        return backup_path, tmp_path
+
+    def on_write_sector(self) -> None:
+        host = self._host
+        if not self._has_target():
+            return
+        is_file = self._mode == HEX_MODE_FILE
+        new_data = bytes(self.grid.data())
+        if len(new_data) != len(self._sector_data) or new_data == self._sector_data:
+            return
+        # Device writes mutate attached hardware, so they need the license bit; a
+        # local image file is the operator's own file, so confirmation + backup only.
+        if not is_file and not host._ensure_feature_or_warn(
+            LICENSE_FEATURE_HEX_WRITE, host._t("写回扇区", "Write sector"), "Write sector"
+        ):
+            return
+        if host._current_task() is not None:
+            QtWidgets.QMessageBox.warning(
+                host, host._t("提示", "Notice"),
+                host._t("有任务正在运行，请先等待或中止后再写回。", "A task is running; wait or abort before writing."),
+            )
+            return
+
+        changed = len(self.grid.modified_offsets())
+        label = self._target_label()
+        offset = self._absolute_offset()
+        length = len(new_data)
+        if is_file:
+            target_desc_zh = f"文件：{self._file_path}"
+            target_desc_en = f"File: {self._file_path}"
+            where_desc_zh = f"绝对偏移：0x{offset:08X}"
+            where_desc_en = f"Absolute offset: 0x{offset:08X}"
+        else:
+            d = self._disk()
+            if d is None:
+                return
+            target_desc_zh = f"磁盘：PhysicalDrive {d.number}\n分区：{label}"
+            target_desc_en = f"Disk: PhysicalDrive {d.number}\nPartition: {label}"
+            where_desc_zh = f"分区内偏移：0x{self._sector * DISK_SECTOR_SIZE:08X}\n磁盘偏移：0x{offset:08X}"
+            where_desc_en = (
+                f"Offset in partition: 0x{self._sector * DISK_SECTOR_SIZE:08X}\n"
+                f"Offset on disk: 0x{offset:08X}"
+            )
+        if not host._confirm_action(
+            title_zh="确认写回扇区",
+            title_en="Confirm Sector Write",
+            body_zh=(
+                f"{target_desc_zh}\n扇区：{self._sector}\n{where_desc_zh}\n"
+                f"长度：{length} 字节\n变更字节：{changed} 个\n\n"
+                "写入前会自动备份原始数据。"
+            ),
+            body_en=(
+                f"{target_desc_en}\nSector: {self._sector}\n{where_desc_en}\n"
+                f"Length: {length} bytes\nChanged bytes: {changed}\n\n"
+                "The original bytes are backed up before writing."
+            ),
+            ok_zh="写入", ok_en="Write", danger=True,
+        ):
+            return
+
+        backup_path, tmp_path = self._hex_backup_paths(label or "file")
+        try:
+            with open(backup_path, "wb") as f:
+                f.write(self._sector_data)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(host, host._t("备份失败", "Backup Failed"), str(e))
+            return
+
+        if is_file:
+            if not self._write_file_range(offset, new_data, backup_path):
+                return
+        else:
+            if not self._write_partition_range(offset, new_data, backup_path, tmp_path):
+                return
+
+        self.reload_sector()
+        if self._sector_data == new_data:
+            host.append_log(
+                host._t(
+                    f"{label} 扇区 {self._sector} 写回并校验通过。",
+                    f"{label} sector {self._sector} written and verified.",
+                )
+            )
+            self.grid.accept_changes()
+        else:
+            host.append_log(
+                host._t(
+                    f"{label} 扇区 {self._sector} 回读不一致，可用备份恢复：{backup_path}",
+                    f"{label} sector {self._sector} read-back mismatch; restore from {backup_path}",
+                )
+            )
+            QtWidgets.QMessageBox.warning(
+                host,
+                host._t("回读不一致", "Read-back Mismatch"),
+                host._t(
+                    f"写入已执行，但回读内容与预期不一致。\n原始数据备份：\n{backup_path}",
+                    f"The write ran but the read-back does not match.\nOriginal backup:\n{backup_path}",
+                ),
+            )
+        self._refresh_actions()
+
+    def _write_file_range(self, offset: int, new_data: bytes, backup_path: str) -> bool:
+        """Write bytes into the local file in place; never grows the file."""
+        host = self._host
+        host.append_log(host._t(f"文件写回：备份 -> {backup_path}", f"File write: backup -> {backup_path}"))
+        try:
+            size = os.path.getsize(self._file_path)
+            if offset + len(new_data) > size:
+                raise IOError(
+                    host._t(
+                        f"写入超出文件范围（offset={offset} size={len(new_data)} file_size={size}）。",
+                        f"Write exceeds file bounds (offset={offset} size={len(new_data)} file_size={size}).",
+                    )
+                )
+            with open(self._file_path, "r+b") as f:
+                f.seek(offset)
+                f.write(new_data)
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception as e:
+            host.append_log(
+                host._t(
+                    f"文件写回失败：{e}；可用备份恢复：{backup_path}",
+                    f"File write failed: {e}; restore from {backup_path}",
+                )
+            )
+            QtWidgets.QMessageBox.critical(
+                host,
+                host._t("写回失败", "Write Failed"),
+                host._t(
+                    f"写回失败：{e}\n原始数据已备份到：\n{backup_path}",
+                    f"Write failed: {e}\nOriginal bytes backed up to:\n{backup_path}",
+                ),
+            )
+            return False
+        return True
+
+    def _write_partition_range(self, offset: int, new_data: bytes, backup_path: str, tmp_path: str) -> bool:
+        """Write via gpt_tool so the partition bounds check and progress still apply."""
+        host = self._host
+        d = self._disk()
+        if d is None:
+            return False
+        name = str((self._part or {}).get("name") or "")
+        rel = self._sector * DISK_SECTOR_SIZE
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(new_data)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(host, host._t("写入准备失败", "Prepare Failed"), str(e))
+            return False
+        host.append_log(host._t(f"扇区写回：备份 -> {backup_path}", f"Sector write: backup -> {backup_path}"))
+        if name:
+            # --name + --rel-offset lets gpt_tool enforce "rel + size <= partition size".
+            cmd = [
+                sys.executable, os.path.join(TOOLS_DIR, "gpt_tool.py"), "write",
+                "--disk", str(d.number), "--name", name,
+                "--rel-offset", str(rel), "--size", str(len(new_data)),
+                "--in", tmp_path, "--progress", "--speed-mode", host._selected_speed_mode(),
+                "--no-align-sector", "--verify", "--i-know-what-im-doing",
+            ]
+        else:
+            cmd = [
+                sys.executable, os.path.join(TOOLS_DIR, "gpt_tool.py"), "write",
+                "--disk", str(d.number), "--offset", str(offset), "--size", str(len(new_data)),
+                "--in", tmp_path, "--progress", "--speed-mode", host._selected_speed_mode(),
+                "--no-align-sector", "--verify", "--i-know-what-im-doing",
+            ]
+        rc = host._run_cmd_with_progress(cmd, timeout_sec=600)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        if rc != 0:
+            host.append_log(
+                host._t(
+                    f"扇区写回失败，exit_code={rc}；可用备份恢复：{backup_path}",
+                    f"Sector write failed, exit_code={rc}; restore from {backup_path}",
+                )
+            )
+            QtWidgets.QMessageBox.critical(
+                host,
+                host._t("写回失败", "Write Failed"),
+                host._t(
+                    f"写回失败（exit={rc}）。\n原始数据已备份到：\n{backup_path}",
+                    f"Write failed (exit={rc}).\nOriginal bytes backed up to:\n{backup_path}",
+                ),
+            )
+            return False
+        return True
+
+
+class _MeterChannel:
+    """Peers that share one logical meter (the footer copy plus page mirrors).
+
+    Peers are held as plain ``weakref`` objects in a list rather than a ``WeakSet``:
+    hashing a PySide widget whose C++ side is already destroyed aborts the process,
+    and widget teardown at app exit is exactly when that happens.
+    """
+
+    __slots__ = ("peers",)
+
+    def __init__(self) -> None:
+        self.peers: List["weakref.ref"] = []
+
+    def add(self, widget) -> None:
+        self.peers = [r for r in self.peers if r() is not None]
+        self.peers.append(weakref.ref(widget))
+
+    def live(self) -> List[Any]:
+        out: List[Any] = []
+        alive: List["weakref.ref"] = []
+        for r in self.peers:
+            w = r()
+            if w is not None:
+                alive.append(r)
+                out.append(w)
+        self.peers = alive
+        return out
+
+
+_METER_CHANNELS: Dict[str, "_MeterChannel"] = {}
+
+
+class _ElidedLabel(QtWidgets.QLabel):
+    """One-line label that elides at its right edge instead of demanding width.
+
+    A row label (target description, sector totals) can be arbitrarily long, and a
+    plain QLabel's sizeHint would either widen the whole card or reserve nothing and
+    collapse. Ignored horizontal policy plus an elided paint keeps the row stable; the
+    full text stays available as a tooltip.
+    """
+
+    def __init__(
+        self,
+        text: str = "",
+        parent: Optional[QtWidgets.QWidget] = None,
+        *,
+        align_right: bool = False,
+        max_hint_width: Optional[int] = None,
+    ):
+        super().__init__(text, parent)
+        self._full_text = text
+        self._align_right = bool(align_right)
+        # Preferred (not Ignored): with a stretch factor the row hands the leftover
+        # width here, and paintEvent elides whatever does not fit.
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        # ``QLabel.sizeHint`` is the *full* text width and a layout sums minimumSize
+        # from it, so one long partition label turned the hex page's minimum width
+        # from 790px into 1234px — the window jumped wider as soon as a label filled
+        # in. Capping the hint makes the label claim a fixed, small slice and elide
+        # into it; callers that want the old behaviour leave ``max_hint_width`` None.
+        self._max_hint_width = int(max_hint_width) if max_hint_width else None
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802
+        hint = super().sizeHint()
+        if self._max_hint_width is not None:
+            hint.setWidth(min(hint.width(), self._max_hint_width))
+        return hint
+
+    def minimumSizeHint(self) -> QtCore.QSize:  # noqa: N802
+        hint = super().minimumSizeHint()
+        # An elided label can always shrink to nothing: it is the *layout* that
+        # decides how much room it gets, and paintEvent elides the rest. Without
+        # this, QLabel reports the full text width as the minimum and one long
+        # partition name widens the whole page.
+        hint.setWidth(0)
+        return hint
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        super().setText(self._full_text)
+        self.update()
+
+    def text(self) -> str:  # noqa: N802
+        # Callers compare against the logical value, not the elided rendering.
+        return self._full_text
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:  # noqa: N802
+        painter = QtGui.QPainter(self)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        fm = painter.fontMetrics()
+        # A right-aligned label keeps its tail (the size / total, which is what the
+        # right edge is for), so it elides at the head instead of the head being cut.
+        mode = QtCore.Qt.TextElideMode.ElideLeft if self._align_right else QtCore.Qt.TextElideMode.ElideRight
+        txt = fm.elidedText(self._full_text, mode, self.width())
+        flag = QtCore.Qt.AlignmentFlag.AlignRight if self._align_right else QtCore.Qt.AlignmentFlag.AlignLeft
+        painter.drawText(self.rect(), int(flag | QtCore.Qt.AlignmentFlag.AlignVCenter), txt)
+
+
+def _meter_channel(key: str) -> "_MeterChannel":
+    ch = _METER_CHANNELS.get(str(key))
+    if ch is None:
+        ch = _MeterChannel()
+        _METER_CHANNELS[str(key)] = ch
+    return ch
+
+
+def _meter_slot(key: str, role: str) -> str:
+    """One broadcast slot per widget *role*.
+
+    The channel used to be keyed by the meter alone, so a label's ``setText`` was
+    replayed on every peer — including ``_MirrorButton``, which also has a
+    ``setText``. The abort button therefore showed the progress line
+    (「阶段: 准备中…」) instead of「中止任务」. Keying by role makes the broadcast
+    reach only widgets that interpret the same value.
+    """
+    return f"{key}:{role}"
+
+
+def _make_scroll_area(inner: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+    """Wrap a page card so a short window scrolls it instead of clipping.
+
+    ``QStackedWidget`` reports the tallest page's ``minimumSizeHint``, and
+    ``QSplitter`` uses that as a hard floor even with ``setSizes``. One dense page
+    therefore pinned the log footer to a few lines; a scroll area collapses the
+    page's minimum to the scroll bar's and gives the footer its height back.
+    """
+    area = QtWidgets.QScrollArea()
+    area.setObjectName("pageScrollArea")
+    area.setWidgetResizable(True)
+    area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    area.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    area.setStyleSheet("QScrollArea#pageScrollArea { background: transparent; border: none; }")
+    area.setWidget(inner)
+    return area
+
+
+class FlowLayout(QtWidgets.QLayout):
+    """Left-to-right layout that wraps to a new line instead of clipping.
+
+    An action bar holds up to seven buttons whose widths change with the language
+    ("Backup and Write" is 222px vs 「备份并写入」's 90px). A plain ``QHBoxLayout``
+    therefore either squeezed the buttons below their text width (clipped labels) or
+    forced the whole window wider. Wrapping keeps every label readable at any width.
+
+    Standard Qt pattern: items are laid out at ``heightForWidth`` and the parent
+    reports a height-for-width so the surrounding layout grows when a row wraps.
+    """
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None, *, h_gap: int = 0, v_gap: int = 6):
+        super().__init__(parent)
+        self._items: List[QtWidgets.QLayoutItem] = []
+        self._h_gap = h_gap
+        self._v_gap = v_gap
+        self.setContentsMargins(0, 0, 0, 0)
+        self._dirty = True
+
+    # -- QLayout plumbing ------------------------------------------------
+    def addItem(self, item) -> None:  # noqa: N802
+        self._items.append(item)
+        self._dirty = True
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):  # noqa: N802
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int):  # noqa: N802
+        if 0 <= index < len(self._items):
+            self._dirty = True
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):  # noqa: N802
+        return QtCore.Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QtCore.QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QtCore.QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QtCore.QSize:  # noqa: N802
+        size = QtCore.QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QtCore.QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    # -- the wrap loop ---------------------------------------------------
+    def _do_layout(self, rect: QtCore.QRect, *, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y = eff.x(), eff.y()
+        line_h = 0
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = item.sizeHint()
+            if x != eff.x() and x + hint.width() > eff.right() + 1:
+                # Next item does not fit: wrap before placing it.
+                x = eff.x()
+                y = y + line_h + self._v_gap
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), hint))
+            x = x + hint.width() + self._h_gap
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+class ActionGroup(QtWidgets.QWidget):
+    """One functional cluster in an action bar, separated by a thin rule.
+
+    The operation pages used to put a selection count, a mode switch and six
+    action buttons in a single row with a uniform 8px gap, so nothing read as
+    belonging together and the row had no whitespace. A bar is now built from
+    groups (selection · mode · actions), each with tight internal spacing and a
+    divider between groups.
+    """
+
+    #: Gap between two buttons of the same group.
+    INNER_GAP = 6
+
+    def __init__(
+        self,
+        *buttons,
+        caption: Optional[QtWidgets.QWidget] = None,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ):
+        super().__init__(parent)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(self.INNER_GAP)
+        if caption is not None:
+            lay.addWidget(caption)
+        for btn in buttons:
+            if btn is not None:
+                lay.addWidget(btn)
+
+
+def make_action_bar(*groups) -> QtWidgets.QWidget:
+    """Assemble ``ActionGroup``s into one wrapping row with dividers.
+
+    Gaps: ``GROUP_GAP`` either side of each divider, so a group boundary is ~25px of
+    air versus the 6px between two buttons of the same group.
+
+    ``FlowLayout`` rather than ``QHBoxLayout`` because English labels are much wider
+    than Chinese ones ("Backup and Write" = 222px vs 「备份并写入」 = 90px): a fixed
+    row either clipped the labels or forced the window wider. Wrapping keeps them
+    readable at any window width.
+    """
+    GROUP_GAP = 12
+    bar = QtWidgets.QWidget()
+    lay = FlowLayout(bar, h_gap=0, v_gap=6)
+    lay.setContentsMargins(0, 2, 0, 2)
+    first = True
+    for grp in groups:
+        if grp is None:
+            continue
+        if not first:
+            lay.addItem(_spacer_item(GROUP_GAP, 18))
+            rule = QtWidgets.QFrame()
+            rule.setObjectName("actionBarRule")
+            rule.setFixedSize(1, 18)
+            lay.addWidget(rule)
+            lay.addItem(_spacer_item(GROUP_GAP, 18))
+        lay.addWidget(grp)
+        first = False
+    return bar
+
+
+def _spacer_item(width: int, height: int) -> QtWidgets.QSpacerItem:
+    return QtWidgets.QSpacerItem(
+        width, height, QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed
+    )
+
+
+def _reg_bi(host, target, zh: str, en: str):
+    """Register a bilingual literal on ``target`` and return it.
+
+    MainWindow owns the zh/en registry; a bare test host may not, so fall back to a
+    translated ``setText`` rather than raising in a UI constructor.
+    """
+    reg = getattr(host, "_reg_text", None)
+    if callable(reg):
+        return reg(target, zh, en)
+    t = getattr(host, "_t", None)
+    target.setText(t(zh, en) if callable(t) else zh)
+    return target
+
+
+class _HexHitPill(QtWidgets.QFrame):
+    """One search hit as a compact card: hit number + absolute position.
+
+    Clicking jumps the grid to that hit, so the band of cards is a navigator and not
+    just a readout of what the scan found. The matched bytes stay in the tooltip: the
+    visible line only needs "which one" (序号) and "where" (位置), and dropping the
+    third line keeps every card one row tall so more hits fit in the band.
+    """
+
+    clicked = QtCore.Signal(int)
+
+    def __init__(
+        self,
+        index: int,
+        value: str,
+        meta: str,
+        state: str = "hit",
+        parent: Optional[QtWidgets.QWidget] = None,
+        *,
+        offset: int = 0,
+        tooltip: str = "",
+    ):
+        super().__init__(parent)
+        self._index = int(index)
+        # State kept alongside the widgets so the strip can re-render its generated
+        # sentences on a language switch without parsing its own labels.
+        self.offset = int(offset)
+        self.value_text = value or ""
+        self.detail_text = tooltip or meta
+        self.setObjectName("hexResultPill")
+        self.setProperty("state", state)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        lay = QtWidgets.QHBoxLayout(self)
+        # 12/8 keeps the number off the border instead of touching it.
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(10)
+        self.lb_index = QtWidgets.QLabel(f"#{self._index + 1}")
+        self.lb_index.setObjectName("hexResultIndex")
+        lay.addWidget(self.lb_index)
+        self.lb_meta = QtWidgets.QLabel(meta)
+        self.lb_meta.setObjectName("hexResultMeta")
+        lay.addWidget(self.lb_meta)
+        self._refresh_tooltip()
+
+    def _refresh_tooltip(self) -> None:
+        self.setToolTip(
+            "\n".join(x for x in (self.lb_index.text(), self.detail_text, self.value_text) if x)
+        )
+
+    def set_meta(self, meta: str, tooltip: str = "") -> None:
+        self.lb_meta.setText(meta)
+        if tooltip:
+            self.detail_text = tooltip
+        self._refresh_tooltip()
+
+    def set_active(self, active: bool) -> None:
+        state = "active" if active else "hit"
+        if self.property("state") == state:
+            return
+        self.setProperty("state", state)
+        st = self.style()
+        if st is not None:
+            st.unpolish(self)
+            st.polish(self)
+        self.update()
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.clicked.emit(self._index)
+        super().mouseReleaseEvent(event)
+
+
+class _HexResultStrip(QtWidgets.QFrame):
+    """Search results get their own zone under the grid, never the toolbar.
+
+    The outcome used to be mirrored into a label in the sector/navigation row. Any
+    text there widened the page (one long partition label moved the hex page's
+    ``minimumSizeHint`` from 790px to 1234px) and the entire result was a single
+    sentence. Results are now a caption row plus a wrapping band of hit cards: the
+    band wraps and scrolls, so 500 hits cannot resize the window.
+    """
+
+    MAX_CARDS = 120
+
+    def __init__(self, host, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._host = host
+        self._cards: List[_HexHitPill] = []
+        self._data: Optional[Dict[str, Any]] = None
+        self.setObjectName("hexResultStrip")
+        lay = QtWidgets.QVBoxLayout(self)
+        # 12/10 keeps the caption and the「清除结果」button off the border: the strip is
+        # a card, and a button flush against its rounded corner reads as a bug.
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        head = QtWidgets.QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+        self.lb_caption = _reg_bi(host, QtWidgets.QLabel(), "查找结果", "Search results")
+        self.lb_caption.setObjectName("hexZoneCaption")
+        head.addWidget(self.lb_caption)
+        # Summary text: same tones as the find dialog's status line. Ignored width
+        # policy so the punctuation-heavy sentence can never dictate the page width.
+        self.lb_summary = QtWidgets.QLabel("")
+        self.lb_summary.setObjectName("hexFindStatus")
+        self.lb_summary.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        head.addWidget(self.lb_summary, 1)
+        self.btn_clear = QtWidgets.QPushButton("")
+        self.btn_clear.setObjectName("ghostBtn")
+        _reg_bi(host, self.btn_clear, "清除结果", "Clear results")
+        self.btn_clear.clicked.connect(self.clear_results)
+        head.addWidget(self.btn_clear)
+        lay.addLayout(head)
+
+        # Wrapping band inside a capped-height scroll area: FlowLayout never asks for
+        # more width than it is handed, and the cap keeps the grid's rows intact.
+        self.band = QtWidgets.QWidget()
+        self.band_lay = FlowLayout(self.band, h_gap=8, v_gap=8)
+        # Inset the cards from the strip border so nothing touches the edge.
+        self.band_lay.setContentsMargins(2, 2, 2, 2)
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setObjectName("hexResultScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setFixedHeight(84)
+        self.scroll.setWidget(self.band)
+        lay.addWidget(self.scroll)
+        self.setVisible(False)
+        # The band follows its content (one or two card rows) instead of reserving a
+        # fixed 106px the moment a single hit is found.
+        self._fit_timer = QtCore.QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.setInterval(0)
+        self._fit_timer.timeout.connect(self._fit_band_height)
+
+    # Two rows of cards and no more: the band is a navigator, and every extra row it
+    # reserves comes straight out of the grid's rows (a 3-row band was eating 114px of
+    # a 232px viewport). Anything past two rows scrolls inside the band.
+    MAX_BAND_H = 82
+    MIN_BAND_H = 46
+
+    def _fit_band_height(self) -> None:
+        w = max(1, self.scroll.viewport().width() if self.scroll.viewport() else self.band.width())
+        h = self.band_lay.heightForWidth(w)
+        self.scroll.setFixedHeight(max(self.MIN_BAND_H, min(self.MAX_BAND_H, h + 4)))
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit_timer.start()
+
+    # -- content ---------------------------------------------------------
+    def summary(self) -> QtWidgets.QLabel:
+        return self.lb_summary
+
+    def show_message(self, text: str, tone: str = "idle") -> None:
+        """Status-only update (scanning / no match / error); keeps any cards."""
+        self.lb_summary.setText(text)
+        self.lb_summary.setProperty("tone", tone)
+        st = self.lb_summary.style()
+        if st is not None:
+            st.unpolish(self.lb_summary)
+            st.polish(self.lb_summary)
+        # A busy/error line on its own is still information worth a strip.
+        if not self._cards:
+            self.scroll.setVisible(False)
+            self.btn_clear.setVisible(False)
+        self.setVisible(bool(text) or bool(self._cards))
+
+    def set_hits(
+        self,
+        hits: List[int],
+        needle: bytes,
+        *,
+        active: int = -1,
+        sector_size: int = DISK_SECTOR_SIZE,
+        read_sector=None,
+    ) -> None:
+        """Render ``hits`` as cards showing「序号 + 位置」.
+
+        The matched bytes only feed the tooltip: a band of three-line blocks pushes
+        the grid up and hides every hit past the first row, so each card is a single
+        line.
+        """
+        self.clear_cards()
+        self._data = {"hits": list(hits), "needle": bytes(needle), "active": int(active)}
+        if not hits:
+            self.lb_summary.setText("")
+            self.setVisible(False)
+            return
+        # Showing the strip is part of rendering hits: a hidden widget never gets a
+        # layout pass, so every card would sit unplaced at (0, 0).
+        self.setVisible(True)
+        self.btn_clear.setVisible(True)
+        self.scroll.setVisible(True)
+        sector_cache: Dict[int, bytes] = {}
+        shown = hits[: self.MAX_CARDS]
+        for idx, off in enumerate(shown):
+            sector = off // sector_size
+            data = sector_cache.get(sector)
+            if data is None and callable(read_sector):
+                try:
+                    data = read_sector(sector) or b""
+                except Exception:
+                    data = b""
+                sector_cache[sector] = data
+            inner = off - sector * sector_size
+            raw = b""
+            if data:
+                raw = bytes(data[inner:inner + len(needle)])
+            value = raw.decode("ascii", "replace") if raw else ""
+            value = "".join(ch if 32 <= ord(ch) < 127 else "." for ch in value)
+            card = _HexHitPill(
+                idx,
+                value,
+                self._meta_text(off),
+                "active" if idx == active else "hit",
+                offset=off,
+                tooltip=self._tooltip_text(off),
+            )
+            card.clicked.connect(self._on_card_clicked)
+            self.band_lay.addWidget(card)
+            # A widget reparented by a layout stays hidden until shown, and
+            # FlowLayout skips hidden items — without this every card sat at (0,0).
+            card.show()
+            self._cards.append(card)
+        if len(hits) > len(shown):
+            more = QtWidgets.QLabel(
+                self._host._t(f"还有 {len(hits) - len(shown)} 处…", f"+{len(hits) - len(shown)} more…")
+            )
+            more.setObjectName("hexResultMore")
+            self.band_lay.addWidget(more)
+            more.show()
+        self._fit_timer.start()
+        # Deferred: the cards have no geometry until the layout runs once. `self` is
+        # the context object so a torn-down strip drops the callback.
+        QtCore.QTimer.singleShot(0, self, lambda: self.scroll_to(active))
+
+    def _meta_text(self, off: int, lang_zh: Optional[bool] = None) -> str:
+        """The card's position line: hex offset only, matching the grid's row gutter.
+
+        The decimal value and the「位置：」sentence live in the tooltip. Printing both
+        forms inline made a card ~334px wide, so only two fit per row and the band ate
+        186px of grid height.
+        """
+        del lang_zh
+        return f"0x{off:08X}"
+
+    def _tooltip_text(self, off: int, lang_zh: Optional[bool] = None) -> str:
+        at_zh = f"位置：{off} (0x{off:08X})"
+        at_en = f"At {off} (0x{off:08X})"
+        if lang_zh is None:
+            return self._host._t(at_zh, at_en)
+        return at_zh if lang_zh else at_en
+    def scroll_to(self, index: int) -> None:
+        """Bring card ``index`` into the band's viewport.
+
+        Jumping the grid to a hit's sector is only half the job: with 30+ hits the
+        highlighted card sits rows below the visible band, so the operator sees the
+        data move but no matching card.
+        """
+        if not (0 <= index < len(self._cards)):
+            return
+        self.scroll.ensureWidgetVisible(self._cards[index], 24, 12)
+
+    def set_active(self, active: int) -> None:
+        if self._data is None:
+            return
+        self._data["active"] = int(active)
+        for idx, card in enumerate(self._cards):
+            card.set_active(idx == active)
+        self.scroll_to(active)
+
+    @QtCore.Slot(int)
+    def _on_card_clicked(self, index: int) -> None:
+        nav = self.jump_handler()
+        if callable(nav):
+            nav(index)
+
+    def jump_handler(self):
+        """The page installs its own jump callback; the strip stays layout-only."""
+        return getattr(self, "_jump", None)
+
+    def set_jump_handler(self, fn) -> None:
+        self._jump = fn
+
+    def card_count(self) -> int:
+        return len(self._cards)
+
+    def clear_cards(self) -> None:
+        for card in self._cards:
+            self.band_lay.removeWidget(card)
+            card.setParent(None)
+            card.deleteLater()
+        self._cards = []
+        self._data = None
+
+    def clear_results(self) -> None:
+        self.clear_cards()
+        self.lb_summary.setText("")
+        self.lb_summary.setProperty("tone", "idle")
+        self.setVisible(False)
+        nav = getattr(self, "_clear_handler", None)
+        if callable(nav):
+            nav()
+
+    def set_clear_handler(self, fn) -> None:
+        self._clear_handler = fn
+
+    def retranslate(self, lang_zh: bool) -> None:
+        def t(zh: str, en: str) -> str:
+            return zh if lang_zh else en
+
+        self.lb_caption.setText(t("查找结果", "Search results"))
+        self.btn_clear.setText(t("清除结果", "Clear results"))
+        # Position text is generated per hit, so re-render each card's line from the
+        # offset it carries rather than translating its label.
+        for card in self._cards:
+            card.set_meta(
+                self._meta_text(card.offset), self._tooltip_text(card.offset, lang_zh)
+            )
+
+
+def _meter_broadcast(sender, key: str, method: str, *args) -> None:
+    """Replay one setter on every peer except the sender.
+
+    Re-entrancy is guarded by identity (not by a set of widgets, for the same
+    destroyed-C++-object reason as above): the broadcast of peer A must not push
+    the value back to the original sender and recurse forever.
+    """
+    stack = _METER_UPDATING
+    if any(w is sender for w in stack):
+        return
+    stack.append(sender)
+    try:
+        for peer in _meter_channel(key).live():
+            if peer is sender:
+                continue
+            stack.append(peer)
+            try:
+                getattr(peer, method)(*args)
+            except Exception:
+                # A mirror being torn down (page rebuilt) must not break the primary.
+                pass
+            finally:
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i] is peer:
+                        del stack[i]
+                        break
+    finally:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i] is sender:
+                del stack[i]
+                break
+
+
+# Widgets currently being updated by a broadcast, outermost first.
+_METER_UPDATING: List[Any] = []
+
+
+class _MirrorProgressBar(QtWidgets.QProgressBar):
+    """Progress bar that pushes setValue/setRange to every registered peer.
+
+    The footer's progress widgets were referenced from ~40 call sites
+    (``self.progress.setValue(...)`` and friends). Broadcasting from the widget
+    itself keeps those call sites untouched while the visible copy moves into the
+    task-queue tab and each operation page.
+    """
+
+    _ROLE = "bar"
+
+    def __init__(self, meter_key: str, *, mirror: bool = False, parent=None):
+        super().__init__(parent)
+        self._meter_key = _meter_slot(meter_key, self._ROLE)
+        self._mirror = bool(mirror)
+        _meter_channel(self._meter_key).add(self)
+
+    def add_peer(self) -> None:
+        """Re-register after the widget was unregistered (page rebuild)."""
+        _meter_channel(self._meter_key).add(self)
+
+    def setValue(self, value: int) -> None:  # noqa: N802
+        super().setValue(value)
+        _meter_broadcast(self, self._meter_key, "setValue", value)
+
+    def setRange(self, minimum: int, maximum: int) -> None:  # noqa: N802
+        super().setRange(minimum, maximum)
+        _meter_broadcast(self, self._meter_key, "setRange", minimum, maximum)
+
+
+class _MirrorLabel(QtWidgets.QLabel):
+    """Label that pushes setText to every registered peer of the *same role*."""
+
+    _ROLE = "text"
+
+    def __init__(self, meter_key: str, text: str = "", *, mirror: bool = False, parent=None):
+        super().__init__(text, parent)
+        self._meter_key = _meter_slot(meter_key, self._ROLE)
+        self._mirror = bool(mirror)
+        _meter_channel(self._meter_key).add(self)
+
+    def add_peer(self) -> None:
+        _meter_channel(self._meter_key).add(self)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        _meter_broadcast(self, self._meter_key, "setText", text)
+
+
+class _MirrorStatusLabel(_MirrorLabel):
+    """The「状态」cell/pill of the meter (its own slot, so it cannot hit the text cells)."""
+
+    _ROLE = "status"
+
+
+# Prefixes the status label carries but the pill should not display.
+_STATUS_PREFIXES = ("状态: ", "状态:", "Status: ", "Status:")
+
+
+class _MeterStatusLabel(_MirrorStatusLabel):
+    """Status pill: shows「运行中 / 成功 / 失败」and hides itself while idle.
+
+    Callers still write the full「状态: 运行中」sentence (``_apply_language_to_ui``
+    matches on it), so the prefix is stripped for display and ``text()`` keeps
+    returning what was set — otherwise the status-dot bone map stops matching.
+    """
+
+    def __init__(self, meter_key: str, text: str = "", *, mirror: bool = False, parent=None):
+        self._raw = ""
+        super().__init__(meter_key, text, mirror=mirror, parent=parent)
+
+    @staticmethod
+    def _bare(text: str) -> str:
+        out = (text or "").strip()
+        for pre in _STATUS_PREFIXES:
+            if out.startswith(pre):
+                return out[len(pre):].strip()
+        return out
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._raw = text or ""
+        display = self._bare(self._raw)
+        # Bypass _MirrorLabel.setText's tooltip=full-text default; the pill is short.
+        QtWidgets.QLabel.setText(self, display)
+        _meter_broadcast(self, self._meter_key, "setText", text)
+        self.setVisible(bool(display) and self._raw.strip() not in _METER_IDLE_STATUS)
+        self.setProperty("state", self._state_key(display))
+        st = self.style()
+        if st is not None:
+            st.unpolish(self)
+            st.polish(self)
+
+    def text(self) -> str:  # noqa: N802
+        return self._raw
+
+    @staticmethod
+    def _state_key(display: str) -> str:
+        low = display.strip().lower()
+        if low in ("运行中", "running"):
+            return "running"
+        if low in ("成功", "success", "完成", "done"):
+            return "success"
+        if low in ("失败", "failed"):
+            return "failed"
+        if low in ("已中止", "aborted"):
+            return "aborted"
+        return "idle"
+
+
+class _MirrorButton(QtWidgets.QPushButton):
+    """Button that pushes setEnabled/setText to every peer button.
+
+    ``setText`` stays on the button's own slot: replaying a label's progress line
+    onto it is what made the abort button read「阶段: 准备中…」.
+    """
+
+    _ROLE = "button"
+
+    def __init__(self, meter_key: str, text: str = "", *, mirror: bool = False, parent=None):
+        super().__init__(text, parent)
+        self._meter_key = _meter_slot(meter_key, self._ROLE)
+        self._mirror = bool(mirror)
+        _meter_channel(self._meter_key).add(self)
+
+    def add_peer(self) -> None:
+        _meter_channel(self._meter_key).add(self)
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        _meter_broadcast(self, self._meter_key, "setEnabled", enabled)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        _meter_broadcast(self, self._meter_key, "setText", text)
+
+
+METER_PRIMARY = "primary"
+
+# The idle status string costs a blank row on every page that shows a meter.
+_METER_IDLE_STATUS = ("状态: 空闲", "Status: Idle")
+
+
+class MeterSummary(QtWidgets.QWidget):
+    """Structured readout: one cell per number, instead of one crammed string.
+
+    The old meter drew「进度: 12%  速度: 8.1 MB/s  预计剩余: 3 秒  阶段: 传输中」
+    as a single label next to the status text and the abort button, all in one row,
+    so the values ran together with no whitespace. Here each value is its own cell:
+    a muted caption followed by its value, separated by generous gaps.
+
+    ``setText`` still accepts that legacy one-line sentence (and ``text()`` returns
+    it) so the existing call sites keep working; the string is parsed into the
+    cells. ``setFields`` is the structured entry point for new code.
+    """
+
+    _ROLE = "summary"
+
+    # (key, Chinese caption, English caption)
+    _FIELDS = (
+        ("progress", "进度", "Progress"),
+        ("speed", "速度", "Speed"),
+        ("eta", "预计剩余", "ETA"),
+        ("stage", "阶段", "Stage"),
+    )
+
+    #: Gap between two cells. Wide enough that neighbouring values never read as one.
+    CELL_GAP = 22
+    #: Gap between a caption and its own value.
+    INNER_GAP = 6
+
+    def __init__(self, meter_key: str, host, *, mirror: bool = True, parent=None):
+        super().__init__(parent)
+        self._host = host
+        self._meter_key = _meter_slot(meter_key, self._ROLE)
+        self._mirror = bool(mirror)
+        self._full_text = ""
+        self._values: Dict[str, str] = {k: "--" for k, _, _ in self._FIELDS}
+        self._captions: Dict[str, QtWidgets.QLabel] = {}
+        self._value_widgets: Dict[str, QtWidgets.QLabel] = {}
+
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        for idx, (key, zh, en) in enumerate(self._FIELDS):
+            if idx:
+                row.addSpacing(self.CELL_GAP)
+            cap = QtWidgets.QLabel(host._t(zh, en))
+            cap.setObjectName("meterCaption")
+            val = _ElidedLabel("--")
+            val.setObjectName("meterValue")
+            # Stage can be long ("准备中：自动测速…"); let it absorb the slack.
+            if key == "stage":
+                val.setSizePolicy(
+                    QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred
+                )
+            self._captions[key] = cap
+            self._value_widgets[key] = val
+            row.addWidget(cap)
+            row.addSpacing(self.INNER_GAP)
+            row.addWidget(val, 1 if key == "stage" else 0)
+        _meter_channel(self._meter_key).add(self)
+
+    # -- value plumbing -------------------------------------------------
+    def add_peer(self) -> None:
+        _meter_channel(self._meter_key).add(self)
+
+    def retranslate(self) -> None:
+        for key, zh, en in self._FIELDS:
+            cap = self._captions.get(key)
+            if cap is not None:
+                cap.setText(self._host._t(zh, en))
+
+    def value_label(self, key: str) -> QtWidgets.QLabel:
+        return self._value_widgets[key]
+
+    def setFields(self, **fields) -> None:  # noqa: N802
+        """Update cells by name; ``None`` leaves a cell untouched."""
+        changed = False
+        for key, _zh, _en in self._FIELDS:
+            if key not in fields:
+                continue
+            val = fields[key]
+            if val is None:
+                continue
+            txt = str(val)
+            if self._values.get(key) != txt:
+                self._values[key] = txt
+                lb = self._value_widgets.get(key)
+                if lb is not None:
+                    lb.setText(txt)
+                changed = True
+        if changed:
+            self._full_text = self._compose()
+            self.setToolTip(self._full_text)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        """Parse the legacy「label: value  label: value」line into the cells."""
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        parsed = self._parse(self._full_text)
+        if parsed:
+            for key, val in parsed.items():
+                self._values[key] = val
+                lb = self._value_widgets.get(key)
+                if lb is not None:
+                    lb.setText(val)
+        _meter_broadcast(self, self._meter_key, "setText", text)
+
+    def text(self) -> str:  # noqa: N802
+        return self._full_text
+
+    def set_stage(self, stage: str) -> None:
+        self.setFields(stage=stage)
+
+    def _compose(self) -> str:
+        zh = bool(getattr(self._host, "_lang_zh", lambda: True)())
+        parts = []
+        for key, cap_zh, cap_en in self._FIELDS:
+            cap = cap_zh if zh else cap_en
+            parts.append(f"{cap}: {self._values.get(key, '--')}")
+        return "  ".join(parts)
+
+    def _parse(self, text: str) -> Dict[str, str]:
+        """Split the legacy line on its caption tokens.
+
+        The sentence is 「进度: 12%  速度: 8.1 MB/s  预计剩余: 3 秒  阶段: 传输中」; any
+        caption may be absent. Double spaces separate cells, but a caption itself
+        never contains them, so scanning for the next known caption is safe.
+        """
+        out: Dict[str, str] = {}
+        if not text:
+            return out
+        marks = []
+        for key, zh, en in self._FIELDS:
+            for cap in (zh, en):
+                needle = f"{cap}:"
+                idx = text.find(needle)
+                if idx >= 0:
+                    marks.append((idx, key, idx + len(needle)))
+        if not marks:
+            return out
+        marks.sort()
+        for i, (_idx, key, val_start) in enumerate(marks):
+            val_end = marks[i + 1][0] if i + 1 < len(marks) else len(text)
+            val = text[val_start:val_end].strip().rstrip("、,")
+            out[key] = val
+        return out
+
+
+class TaskMeter(QtWidgets.QFrame):
+    """Progress card: one readout row (values · status · abort) above a 6px bar.
+
+    Two problems with the version this replaces:
+
+    * every number shared one label (「进度: 12%  速度: …  预计剩余: …  阶段: …」) and
+      was drawn flush against the status text and the abort button, so the row read
+      as one undifferentiated mash with no whitespace;
+    * because the meter broadcast was keyed by the meter alone, that label's
+      ``setText`` was replayed on the abort button too, which then showed the
+      progress line instead of「中止任务」.
+
+    Now the numbers are separate caption+value cells with fixed gaps
+    (``MeterSummary``), the status is a colour-coded pill, and the abort button is
+    pinned right behind a stretch. The card stays ~2 rows tall so operation pages
+    keep their table height.
+    """
+
+    def __init__(self, host, *, mirror: bool = True, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._host = host
+        self.setObjectName("taskMeter")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(14, 8, 14, 8)
+        lay.setSpacing(7)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+
+        self.lb_title = _MirrorLabel(METER_PRIMARY, host._t("任务状态", "Task"), mirror=mirror)
+        self.lb_title.setObjectName("meterTitle")
+        # Rule between the title and the values: a visual group boundary without a
+        # full-height divider line.
+        self._title_rule = QtWidgets.QFrame()
+        self._title_rule.setObjectName("meterRule")
+        self._title_rule.setFixedSize(1, 14)
+
+        # Number cells: 进度 | 速度 | 预计剩余 | 阶段.
+        self.summary = MeterSummary(METER_PRIMARY, host, mirror=mirror)
+
+        self.lb_status = _MeterStatusLabel(METER_PRIMARY, "", mirror=mirror)
+        self.lb_status.setObjectName("meterStatusPill")
+        self.lb_status.hide()
+        self.btn_abort = _MirrorButton(METER_PRIMARY, host._t("中止任务", "Abort Task"), mirror=mirror)
+        self.btn_abort.setObjectName("dangerBtn")
+        self.btn_abort.setFixedHeight(26)
+        # Fixed width, not minimum: when the status pill hides itself on idle, the
+        # action row's stretch would otherwise blow the button out to ~158px.
+        self.btn_abort.setFixedWidth(96)
+        self.btn_abort.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        self.btn_abort.setEnabled(host._task_running_now())
+        self.btn_abort.clicked.connect(lambda: host.on_abort_task())
+
+        row.addWidget(self.lb_title)
+        row.addSpacing(12)
+        row.addWidget(self._title_rule)
+        row.addSpacing(12)
+        row.addWidget(self.summary, 1)
+        # Action cluster: pill + abort keep a 10px gap between them, and the cluster
+        # itself is separated from the numbers by 16px. When the pill is hidden (idle)
+        # its spacing collapses with it, so the row does not keep a dead 26px gap.
+        actions = QtWidgets.QWidget()
+        actions_lay = QtWidgets.QHBoxLayout(actions)
+        actions_lay.setContentsMargins(0, 0, 0, 0)
+        actions_lay.setSpacing(10)
+        actions_lay.addWidget(self.lb_status)
+        actions_lay.addWidget(self.btn_abort)
+        row.addSpacing(16)
+        row.addWidget(actions, 0)
+        lay.addLayout(row)
+
+        self.progress = _MirrorProgressBar(METER_PRIMARY, mirror=mirror)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(6)
+        lay.addWidget(self.progress)
+
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
+
+    # -- legacy aliases: ~40 call sites still write through these ---------
+    @property
+    def lb_text(self) -> "MeterSummary":
+        """The old single-line label. ``setText`` still works; it is parsed."""
+        return self.summary
+
+    def set_stage(self, stage: str) -> None:
+        self.summary.set_stage(stage)
+
+    def retranslate(self) -> None:
+        self.btn_abort.setText(self._host._t("中止任务", "Abort Task"))
+        if hasattr(self, "lb_title"):
+            self.lb_title.setText(self._host._t("任务状态", "Task"))
+        if hasattr(self, "summary"):
+            self.summary.retranslate()
+
+
+@dataclass
+class TaskItem:
+    """One queued operation shown in the task queue tab.
+
+    ``runner`` is the callable that performs the work; it returns an exit code
+    (0 = success) and may raise. ``progress``/``speed_bps`` are written by the
+    running command's PROGRESS lines so the tab reflects live state.
+    """
+
+    id: int
+    kind: str
+    target: str
+    runner: Any = None
+    status: str = "pending"  # pending | running | done | failed | stopped
+    progress: float = 0.0
+    speed_bps: float = 0.0
+    detail: str = ""
+    # Stage token from STAGE/阶段 lines ("传输中", "校验中…"), shown next to speed/ETA.
+    stage: str = ""
+    # Seconds left, filled from the same smoothed speed the meter shows.
+    eta_sec: Optional[float] = None
+
+    def status_label(self, t_fn) -> str:
+        if self.status == "running":
+            return t_fn("进行中", "running")
+        if self.status == "done":
+            return t_fn("完成", "done")
+        if self.status == "failed":
+            return t_fn("失败", "failed")
+        if self.status == "stopped":
+            return t_fn("已停止", "stopped")
+        return t_fn("排队中", "pending")
+
+
 class Worker(QtCore.QObject):
     finished = QtCore.Signal(object, object)  # (result, error)
     log = QtCore.Signal(str)
@@ -1481,6 +4887,110 @@ class Worker(QtCore.QObject):
         except Exception as e:
             # Attach traceback for UI display
             self.finished.emit(None, RuntimeError(str(e) + "\n" + traceback.format_exc()))
+
+
+# ---------------------------------------------------------------------------
+# 宿主后台任务的生命周期
+# ---------------------------------------------------------------------------
+# QThread 若以窗口为父对象，窗口析构时会连带销毁仍在运行的线程，Qt 直接
+# fail-fast（Windows 上 0xC0000409）。这里用模块级列表持有，并在退出路径上
+# 显式等待，保证线程先结束、再销毁。
+_HOST_BG_JOBS: List[Dict[str, Any]] = []
+_BG_JOBS_GUARD_INSTALLED = False
+
+
+def wait_for_host_bg_jobs(timeout_ms: int = 3000) -> bool:
+    """等在跑的宿主后台线程结束；返回是否已全部结束。
+
+    ``timeout_ms`` 是**总**预算，不是一个线程一份：逐个等 N 个线程乘以 N，
+    关窗时间会随卡住的任务数线性变长。
+    """
+    deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+    all_done = True
+    # 不能等「自己」：收尾线程本身也在持有表里，wait 自己会永久死锁
+    # （关闭窗停在某一步不再变化，用户看到的就是卡死）。
+    try:
+        current = QtCore.QThread.currentThread()
+    except Exception:
+        current = None
+    for job in list(_HOST_BG_JOBS):
+        th = job.get("thread")
+        try:
+            if th is None or th is current or not th.isRunning():
+                continue
+            th.quit()
+            remaining_ms = int(max(0.0, deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or not th.wait(remaining_ms):
+                all_done = False
+                # 卡在阻塞调用上的线程打断不了：不再为它继续烧时间，
+                # 直接让 _exit_guard 走快速退出，否则用户要干等满整个预算。
+                break
+        except Exception:
+            all_done = False
+    return all_done
+
+
+def hold_bg_thread(th) -> None:
+    """把手工创建的 QThread 收进模块级持有表（不挂父对象）。
+
+    父对象是窗口时，窗口析构会连带销毁仍在运行的线程，Qt 直接 fail-fast。
+    """
+    _install_bg_jobs_guard()
+    for job in _HOST_BG_JOBS:
+        if job.get("thread") is th:
+            return
+    _HOST_BG_JOBS.append({"thread": th, "worker": None, "hop": None})
+
+
+def release_bg_thread(th) -> None:
+    """线程结束后从持有表移除。"""
+    for job in list(_HOST_BG_JOBS):
+        if job.get("thread") is th:
+            try:
+                _HOST_BG_JOBS.remove(job)
+            except ValueError:
+                pass
+            return
+
+
+def _exit_guard() -> None:
+    """进程退出前的兜底等待。
+
+    线程卡在阻塞的网络读上时 ``quit()`` 打断不了它，等再久也没用；而让 Qt 在
+    解释器退出时析构一个仍在运行的 QThread，会 fail-fast 终止进程
+    （Windows 上 0xC0000409，用户看到的是「关闭软件异常」）。
+    等不到就主动结束进程：宁可跳过解释器清理，也不要崩溃弹窗。
+    """
+    done = wait_for_host_bg_jobs(1200)
+    if os.environ.get("UAVRC_DEBUG_EXIT_GUARD"):
+        print(f"[exit-guard] all_done={done} held={len(_HOST_BG_JOBS)}", flush=True)
+    if done:
+        return
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def _install_bg_jobs_guard() -> None:
+    """首次起线程时挂上兜底等待（只挂一次）。
+
+    - 正常退出：事件循环结束会发 ``aboutToQuit``；
+    - 解释器直接结束：靠 ``atexit``，它在模块与全局变量销毁之前执行。
+    """
+    global _BG_JOBS_GUARD_INSTALLED
+    if _BG_JOBS_GUARD_INSTALLED:
+        return
+    _BG_JOBS_GUARD_INSTALLED = True
+    import atexit
+
+    app = QtCore.QCoreApplication.instance()
+    if app is not None:
+        # 短预算：能等的线程通常几十毫秒就结束，卡在阻塞读上的等再久也没用。
+        app.aboutToQuit.connect(lambda: wait_for_host_bg_jobs(1200))
+    atexit.register(_exit_guard)
 
 
 def _qprocess_exit_code_py(code, proc: QtCore.QProcess | None = None) -> int:
@@ -1617,22 +5127,494 @@ class _MainNavIconDelegate(QtWidgets.QStyledItemDelegate):
         return QtCore.QSize(130, max(40, icon_sz.height() + 16))
 
 
+class _PartCheckDelegate(QtWidgets.QStyledItemDelegate):
+    """Vector checkbox/radio indicator for the partition table check column.
+
+    The native table indicator is drawn by the platform QStyle, so it looks
+    different on every Windows version and is too small to notice. This paints
+    it ourselves (crisp at any DPI) and owns the click handling, which also
+    removes the old double-toggle: cellClicked flipped the state while the
+    ItemIsUserCheckable item flipped it again.
+    """
+
+    RADIUS = 4
+    SIZE = 16
+
+    def _is_radio(self, widget: QtWidgets.QWidget) -> bool:
+        return str(widget.property("checkMode") or "checkbox") == "radio"
+
+    @staticmethod
+    def _state_value(state) -> int:
+        """CheckStateRole comes back as an enum on some paths and an int on others."""
+        return int(getattr(state, "value", state) or 0)
+
+    @classmethod
+    def indicator_rect(cls, rect: QtCore.QRect) -> QtCore.QRectF:
+        # Float geometry: QRect.center() truncates, so an odd-width cell puts the
+        # indicator half a pixel off, which is very visible inside a 16px circle.
+        cx = rect.x() + rect.width() / 2.0
+        cy = rect.y() + rect.height() / 2.0
+        half = cls.SIZE / 2.0
+        return QtCore.QRectF(cx - half, cy - half, cls.SIZE, cls.SIZE)
+
+    def paint(self, painter: QtGui.QPainter, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex) -> None:
+        widget = option.widget
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        # State_On is not reliably set for a check column, so read the model role
+        # directly and keep State_On only as a fallback.
+        role = index.data(QtCore.Qt.ItemDataRole.CheckStateRole)
+        checked = self._state_value(role) == 2 or bool(opt.state & QtWidgets.QStyle.StateFlag.State_On)
+        selected = bool(opt.state & QtWidgets.QStyle.StateFlag.State_Selected)
+        hovered = bool(opt.state & QtWidgets.QStyle.StateFlag.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        rect = opt.rect
+
+        # Row background: checked rows get a soft blue tint so a tick is visible
+        # even from across the table; selection stays the stronger blue.
+        if selected:
+            bg = QtGui.QColor("#DBEAFE")
+        elif checked:
+            bg = QtGui.QColor("#EFF6FF")
+        elif hovered:
+            bg = QtGui.QColor("#F3F4F6")
+        else:
+            bg = QtGui.QColor("#FFFFFF" if index.row() % 2 == 0 else "#F9FAFB")
+        painter.fillRect(rect, bg)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#F3F4F6")))
+        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+
+        box = self.indicator_rect(rect)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        if self._is_radio(widget):
+            painter.setBrush(QtGui.QColor("#2563EB") if checked else QtGui.QColor("#FFFFFF"))
+            if not checked:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#D1D5DB"), 1.5))
+            painter.drawEllipse(box)
+            if checked:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor("#FFFFFF"))
+                painter.drawEllipse(box.center(), 4.0, 4.0)
+        else:
+            painter.setBrush(QtGui.QColor("#2563EB") if checked else QtGui.QColor("#FFFFFF"))
+            if not checked:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#D1D5DB"), 1.5))
+            painter.drawRoundedRect(box, self.RADIUS, self.RADIUS)
+            if checked:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 2.0, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin))
+                # Tick centred inside the box instead of hardcoded pixel offsets.
+                cx, cy = box.center().x(), box.center().y()
+                path = QtGui.QPainterPath()
+                path.moveTo(cx - 3.2, cy + 0.2)
+                path.lineTo(cx - 0.6, cy + 2.8)
+                path.lineTo(cx + 3.4, cy - 2.6)
+                painter.drawPath(path)
+        painter.restore()
+
+    def editorEvent(
+        self,
+        event: QtCore.QEvent,
+        model: QtCore.QAbstractItemModel,
+        option: QtWidgets.QStyleOptionViewItem,
+        index: QtCore.QModelIndex,
+    ) -> bool:
+        widget = option.widget
+        if (
+            event.type() == QtCore.QEvent.Type.MouseButtonRelease
+            and isinstance(event, QtGui.QMouseEvent)
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+            # Whole cell counts as a hit: the indicator itself is only 16px and
+            # users naturally click anywhere in the narrow check column.
+            and option.rect.contains(event.pos())
+        ):
+            table = widget
+            if self._is_radio(widget):
+                for r in range(model.rowCount()):
+                    other = model.index(r, index.column())
+                    model.setData(other, QtCore.Qt.CheckState.Unchecked, QtCore.Qt.ItemDataRole.CheckStateRole)
+                    if r != index.row() and table is not None:
+                        table.clearSelection()
+                model.setData(index, QtCore.Qt.CheckState.Checked, QtCore.Qt.ItemDataRole.CheckStateRole)
+                if table is not None:
+                    table.selectRow(index.row())
+            else:
+                cur = index.data(QtCore.Qt.ItemDataRole.CheckStateRole)
+                checked_now = self._state_value(cur) == 2
+                new = QtCore.Qt.CheckState.Unchecked if checked_now else QtCore.Qt.CheckState.Checked
+                model.setData(index, new, QtCore.Qt.ItemDataRole.CheckStateRole)
+            notify = getattr(table, "_after_part_check_toggled", None)
+            if callable(notify):
+                notify()
+            return True
+        return super().editorEvent(event, model, option, index)
+
+
+def _partition_dot_pixmap(name: str, size: int = PARTITION_DOT_SIZE) -> QtGui.QPixmap:
+    """Small filled circle in the partition's role colour (HiDPI aware)."""
+    dpr = 1.0
+    app = QtWidgets.QApplication.instance()
+    if app is not None and hasattr(app, "devicePixelRatio"):
+        try:
+            dpr = float(app.devicePixelRatio() or 1.0)
+        except Exception:
+            dpr = 1.0
+    pm = QtGui.QPixmap(int(round(size * dpr)), int(round(size * dpr)))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(QtCore.Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    p.setPen(QtCore.Qt.PenStyle.NoPen)
+    p.setBrush(QtGui.QColor(partition_role_color(name)))
+    # Inset by half a pixel so the antialiased rim is not clipped by the pixmap edge.
+    p.drawEllipse(QtCore.QRectF(0.5, 0.5, size - 1.0, size - 1.0))
+    p.end()
+    return pm
+
+
+def make_partition_index_item(index: int, name: str) -> QtWidgets.QTableWidgetItem:
+    """'#' cell: partition index plus a role-coloured dot to tell rows apart."""
+    item = QtWidgets.QTableWidgetItem(str(index))
+    item.setIcon(QtGui.QIcon(_partition_dot_pixmap(name)))
+    item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+    item.setToolTip(f"#{index} {name}")
+    return item
+
+
+class PartitionMapBar(QtWidgets.QWidget):
+    """Proportional partition strip: colour per partition role, click to select.
+
+    A 64 GB disk holding a 17 KB gpt_header would make that segment invisible at
+    true scale, so every segment gets a minimum width. Segments are laid out in
+    table order and clicking one toggles the same check state the table uses, so
+    the strip and the table stay a single source of truth.
+    """
+
+    selectionChanged = QtCore.Signal(str)  # partition name that was toggled
+    MIN_SEGMENT_WIDTH = 3.0
+    GAP = 2.0
+    HEIGHT = 14
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._parts: List[Dict[str, Any]] = []
+        self._selected: set = set()
+        self._spans: List[Tuple[float, float, str]] = []  # (x0, x1, name)
+        self._hover_name = ""
+        self.setFixedHeight(self.HEIGHT)
+        self.setMinimumWidth(120)
+        self.setMouseTracking(True)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+
+    def set_partitions(self, parts: List[Dict[str, Any]]) -> None:
+        self._parts = list(parts or [])
+        known = {str(p.get("name") or "") for p in self._parts}
+        self._selected &= known
+        self._recalc_spans()
+        self.update()
+
+    def set_selected(self, names) -> None:
+        self._selected = {str(n) for n in (names or set())}
+        self.update()
+
+    def selected(self) -> set:
+        return set(self._selected)
+
+    def _recalc_spans(self) -> None:
+        self._spans = []
+        if not self._parts:
+            return
+        w = max(1.0, float(self.width()))
+        n = len(self._parts)
+        gaps = self.GAP * max(0, n - 1)
+        avail = max(1.0, w - gaps)
+        sizes = [max(1, int(p.get("size_bytes") or 0)) for p in self._parts]
+        total = float(sum(sizes)) or 1.0
+        raw = [max(self.MIN_SEGMENT_WIDTH, avail * (s / total)) for s in sizes]
+        # Scaling up the tiny segments overflows the width; shrink the wide ones.
+        over = sum(raw) - avail
+        if over > 0:
+            big = [i for i, v in enumerate(raw) if v > self.MIN_SEGMENT_WIDTH]
+            big_total = sum(raw[i] for i in big) or 1.0
+            for i in big:
+                raw[i] = max(self.MIN_SEGMENT_WIDTH, raw[i] - over * (raw[i] / big_total))
+        x = 0.0
+        for p, seg_w in zip(self._parts, raw):
+            self._spans.append((x, x + seg_w, str(p.get("name") or "")))
+            x += seg_w + self.GAP
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._recalc_spans()
+
+    def _name_at(self, x: float) -> str:
+        for x0, x1, name in self._spans:
+            if x0 <= x <= x1:
+                return name
+        return ""
+
+    def _part_by_name(self, name: str) -> Dict[str, Any]:
+        for p in self._parts:
+            if str(p.get("name") or "") == name:
+                return p
+        return {}
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            name = self._name_at(event.position().x())
+            if name:
+                self.selectionChanged.emit(name)
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        name = self._name_at(event.position().x())
+        if name != self._hover_name:
+            self._hover_name = name
+            if name:
+                p = self._part_by_name(name)
+                self.setToolTip(
+                    f"{name} · LBA {int(p.get('first_lba') or 0):,} · {fmt_size(int(p.get('size_bytes') or 0))}"
+                )
+            else:
+                self.setToolTip("")
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:  # noqa: N802
+        self._hover_name = ""
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:  # noqa: N802
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        if not self._spans:
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor("#F3F4F6"))
+            painter.drawRoundedRect(QtCore.QRectF(self.rect()), 4.0, 4.0)
+            return
+        any_selected = bool(self._selected)
+        h = float(self.height())
+        for x0, x1, name in self._spans:
+            color = QtGui.QColor(partition_role_color(name))
+            selected = name in self._selected
+            if any_selected and not selected:
+                # Dim the rest so the selection reads at a glance.
+                color.setAlphaF(0.35)
+            rect = QtCore.QRectF(x0, 0.0, max(1.0, x1 - x0), h)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(rect, 2.0, 2.0)
+            if selected:
+                pen_color = QtGui.QColor(partition_role_color(name)).darker(140)
+                painter.setPen(QtGui.QPen(pen_color, 1.0))
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0)
+            if name == self._hover_name:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#2563EB"), 1.5))
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(rect.adjusted(0.75, 0.75, -0.75, -0.75), 2.0, 2.0)
+
+
+_PARTITION_TYPE_LABELS = {
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": ("EFI", "#0891B2"),
+    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7": ("data", "#2563EB"),
+    "0fc63daf-8483-4772-8e79-3d69d8477de4": ("Linux", "#16A34A"),
+    "49a4d17f-93a3-45c1-a0de-f50b2ebe2599": ("bootldr", "#D97706"),
+    "21686148-6449-6e6f-744e-656564454649": ("BIOS", "#6B7280"),
+}
+
+
+def partition_type_label(type_guid: str) -> Tuple[str, str]:
+    """Short badge text + colour for a GPT type GUID.
+
+    We only know the type GUID (no filesystem probe for every partition), so the
+    badge reports the GPT type rather than inventing an fs name. Unknown GUIDs
+    fall back to a shortened prefix, which is still enough to tell rows apart.
+    """
+    g = str(type_guid or "").strip().lower()
+    if g in _PARTITION_TYPE_LABELS:
+        return _PARTITION_TYPE_LABELS[g]
+    if not g:
+        return "—", "#6B7280"
+    return g.split("-")[0][:8], "#6B7280"
+
+
+class _PartBadgeDelegate(QtWidgets.QStyledItemDelegate):
+    """Rounded label badge for the partition type column."""
+
+    def paint(self, painter: QtGui.QPainter, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex) -> None:
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
+        style = opt.widget.style() if opt.widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        if not text:
+            return
+        color = QtGui.QColor(str(index.data(QtCore.Qt.ItemDataRole.UserRole) or "#6B7280"))
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        fm = painter.fontMetrics()
+        pad = 6
+        w = min(opt.rect.width() - 4, fm.horizontalAdvance(text) + pad * 2)
+        h = min(fm.height() + 2, max(14, opt.rect.height() - 6))
+        box = QtCore.QRectF(opt.rect.x() + 2, opt.rect.y() + (opt.rect.height() - h) / 2.0, w, h)
+        bg = QtGui.QColor(color)
+        bg.setAlphaF(0.12)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(bg)
+        painter.drawRoundedRect(box, h / 2.0, h / 2.0)
+        painter.setPen(color)
+        painter.drawText(box, int(QtCore.Qt.AlignmentFlag.AlignCenter), text)
+        painter.restore()
+
+
+def make_partition_type_item(type_guid: str) -> QtWidgets.QTableWidgetItem:
+    """Type column cell: short badge text, colour hint, full GUID in the tooltip."""
+    label, color = partition_type_label(type_guid)
+    item = QtWidgets.QTableWidgetItem(label)
+    item.setData(QtCore.Qt.ItemDataRole.UserRole, color)
+    item.setToolTip(str(type_guid or ""))
+    item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+    item.setFlags(item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+    return item
+
+
+class _GripSplitterHandle(QtWidgets.QSplitterHandle):
+    """Splitter handle that looks draggable: hairline rule + centred grip pill.
+
+    The previous build painted the handle fully transparent to get rid of a 5px grey
+    band that read as one of three stacked rules. That fixed the band but removed the
+    only affordance telling the operator the log / task footer can be resized — the
+    boundary looked like dead whitespace, so nobody tried to drag it.
+
+    This keeps the boundary hairline-thin (1px, not a 5px band) and adds a grip that
+    is always visible and highlights on hover / while dragging, so「这里能拖」is
+    readable without hover guessing.
+    """
+
+    GRIP_W = 44
+    GRIP_H = 3
+    HAIRLINE = "#E5E7EB"
+    GRIP_IDLE = "#CBD5E1"
+    GRIP_HOVER = "#94A3B8"
+    GRIP_ACTIVE = "#2563EB"
+
+    _tip_zh = "拖动可调整上方内容与下方日志/任务区的高度"
+    _tip_en = "Drag to resize the content area and the log / task area"
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self._hover = False
+        self._lang_zh = True
+        self.setMouseTracking(True)
+        self.setToolTip(self._tip_zh)
+        if orientation == QtCore.Qt.Orientation.Vertical:
+            self.setCursor(QtCore.Qt.CursorShape.SplitVCursor)
+        else:
+            self.setCursor(QtCore.Qt.CursorShape.SplitHCursor)
+
+    def set_language(self, zh: bool) -> None:
+        self._lang_zh = zh
+        self.setToolTip(self._tip_zh if zh else self._tip_en)
+
+    def enterEvent(self, event) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def _grip_color(self) -> str:
+        if not self.isEnabled():
+            return self.GRIP_IDLE
+        return self.GRIP_ACTIVE if self._hover else self.GRIP_IDLE
+
+    def mousePressEvent(self, event) -> None:
+        # Highlight while dragging too: the cursor leaves the strip once the drag
+        # starts, so hover alone would drop the cue mid-gesture.
+        self._hover = True
+        self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        self._hover = self.underMouse()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect()
+        cx = rect.x() + rect.width() / 2.0
+        cy = rect.y() + rect.height() / 2.0
+        vertical = self.orientation() == QtCore.Qt.Orientation.Vertical
+
+        # 1px hairline down the middle of the strip: the「分割线」itself. Drawn thin
+        # so it is a boundary, not the 5px band that was removed earlier.
+        # A vertical-oriented handle spans a horizontal line, so the line's position
+        # is ``cy`` (centre y) and it runs left→right. Using ``cx`` here drew the
+        # line at y≈467 — off the 10px-tall widget, i.e. invisible.
+        p.setPen(QtGui.QPen(QtGui.QColor(self.HAIRLINE), 1))
+        if vertical:
+            line_y = int(cy) + 0.5
+            p.drawLine(QtCore.QPointF(rect.left(), line_y), QtCore.QPointF(rect.right(), line_y))
+        else:
+            line_x = int(cx) + 0.5
+            p.drawLine(QtCore.QPointF(line_x, rect.top()), QtCore.QPointF(line_x, rect.bottom()))
+
+        # Centred grip, drawn across the split line so it reads as a grab handle.
+        color = QtGui.QColor(self._grip_color())
+        span = self.GRIP_W
+        thickness = self.GRIP_H
+        if vertical:
+            box = QtCore.QRectF(cx - span / 2.0, cy - thickness / 2.0, span, thickness)
+        else:
+            box = QtCore.QRectF(cx - thickness / 2.0, cy - span / 2.0, thickness, span)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(box, thickness / 2.0, thickness / 2.0)
+        p.end()
+
+
+class _GripSplitter(QtWidgets.QSplitter):
+    """QSplitter whose handle is visibly draggable (see ``_GripSplitterHandle``)."""
+
+    def createHandle(self) -> QtWidgets.QSplitterHandle:
+        return _GripSplitterHandle(self.orientation(), self)
+
+
 class MainWindow(QtWidgets.QMainWindow):
-    # Emitted from background worker; queued to GUI thread by Qt (receiver lives here).
     _device_info_bg_finished = QtCore.Signal(int, object, object)  # req_seq, result, error
     # Update check/download: always emit on MainWindow so UI runs on GUI thread.
     _update_check_finished = QtCore.Signal(object, object, bool)  # manifest|None, error|None, silent
     _update_dl_progress = QtCore.Signal(int, int)
     _update_dl_finished = QtCore.Signal(str, str)
     _update_dl_failed = QtCore.Signal(str)
+    # Session expiry may be detected on a worker thread; the UI work happens here.
+    _session_expired = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
         self._lang = LANG_ZH
+        # Bilingual registry for widget text that is *built* with a literal (form-row
+        # captions, section titles). Every entry is re-applied on a language switch,
+        # so a new control only has to register once instead of also remembering to
+        # add a line to _apply_language_to_ui. See `_reg_text`.
+        self._i18n_texts: List[Tuple[Any, str, str]] = []
         self.setWindowTitle(APP_NAME)
         self.resize(1100, 720)
         self._settings = QtCore.QSettings("EMMC_UFS_TOOL", "MVP")
+        # 后台提醒（任务栏闪烁 + 差异化提示音）：只在前台之后打扰用户。
+        self._notifier = Notifier(self, self._settings)
         self._update_check_finished.connect(self._on_update_check_finished)
+        self._session_expired.connect(self._on_session_expired_ui)
         self._update_dl_progress.connect(self._on_update_dl_progress)
         self._update_dl_finished.connect(self._on_update_dl_finished)
         self._update_dl_failed.connect(self._on_update_dl_failed)
@@ -1647,6 +5629,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._image_dirty = False
         self._progress_total = 0
         self._active_process: Optional[subprocess.Popen] = None
+        self._init_task_queue()
         self._abort_requested = False
         self._task_aborted = False
         self._auto_bench_speeds: Dict[int, int] = {}
@@ -1661,6 +5644,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._auth_user_id = ""
         self._auth_user_name = ""
         self._auth_login_email = ""
+        self._auth_avatar_url = ""
+        self._avatar_inflight: set = set()
         self._license_status = "unlicensed"
         self._license_expire_at = ""
         self._license_features: List[str] = []
@@ -1673,6 +5658,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._device_bound = True
         self._device_online_state: Optional[bool] = None
         self._device_conn_busy = False
+        self._disconnect_busy = False
+        # Disks we disconnected this session: kept out of the list until they are
+        # physically gone from a scan, so re-plugging brings them back.
+        self._disconnected_disk_numbers: set = set()
         self._device_conn_poll_active = True
         self._client_config_busy = False
         self._startup_session_busy = False
@@ -1703,6 +5692,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._device_info_watchdog: Optional[QtCore.QTimer] = None
         self._device_info_thread: Optional[QtCore.QThread] = None
         self._device_info_worker: Optional[Worker] = None
+        self._hidden_drive_letters: Dict[int, List[str]] = {}
+        # Keys are reader serial numbers (disk numbers change across replug).
+        self._hidden_letters_by_serial: Dict[str, List[Tuple[int, str]]] = {}
+        self._hide_letters_auto = True
+        self._last_reader_presence: bool = False
+        self._partition_counts: Dict[int, int] = {}
+        # 热插拔自动检测：磁盘号 → GptProbe（或 None 表示探测中/失败）。
+        self._gpt_probe_by_disk: Dict[int, Optional[Any]] = {}
+        self._gpt_probe_seq = 0
+        self._gpt_probe_pending: set = set()
+        self._auto_selected_disk: Optional[int] = None
+        # 用户拒绝过的切换目标（磁盘号）：同一设备插入不再反复弹窗。
+        self._switch_declined: set = set()
+        self._shutting_down = False
         self._device_info_bg_finished.connect(self._on_device_info_bg_finished)
         self._update_check_thread: Optional[QtCore.QThread] = None
         self._update_check_worker: Optional[desktop_updater.ManifestCheckWorker] = None
@@ -1726,6 +5729,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.COL_READ_STATUS = 8
         self.COL_FILE_PATH = 9
         self.COL_WRITE_STATUS = 10
+        self.COL_BACKUP = 11
 
         # Top bar: brand | device+scan | stretch | centered status | stretch | account
         top = QtWidgets.QWidget()
@@ -1765,8 +5769,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lb_disk_picker_chevron.setPixmap(chev.pixmap(20, 20))
         for _w in (self.lb_disk_picker_icon, self.lb_disk_picker_text, self.lb_disk_picker_chevron):
             _w.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        # GPT 自检结果：有可用分区表时常驻显示，作为「这个盘能直接烧」的依据。
+        self.lb_disk_picker_gpt = QtWidgets.QLabel("")
+        self.lb_disk_picker_gpt.setObjectName("diskPickerGpt")
+        self.lb_disk_picker_gpt.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.lb_disk_picker_gpt.hide()
         picker_lay.addWidget(self.lb_disk_picker_icon, 0, QtCore.Qt.AlignVCenter)
         picker_lay.addWidget(self.lb_disk_picker_text, 1, QtCore.Qt.AlignVCenter)
+        picker_lay.addWidget(self.lb_disk_picker_gpt, 0, QtCore.Qt.AlignVCenter)
         picker_lay.addWidget(self.lb_disk_picker_chevron, 0, QtCore.Qt.AlignVCenter)
         self.btn_disk_picker.setToolTip(self._t("选择物理磁盘", "Select physical disk"))
         self._disk_picker_popup: Optional[QtWidgets.QFrame] = None
@@ -1810,6 +5820,36 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_auth_center.setMinimumWidth(120)
         self.btn_auth_center.setMaximumWidth(320)
 
+        # 启动期状态标签：splash 关 → 首屏间的过渡文案，避免短时白屏/无反馈
+        self.lb_startup_hint = QtWidgets.QLabel(self._t("正在加载…", "Loading…"))
+        self.lb_startup_hint.setObjectName("startupHint")
+        self.lb_startup_hint.setStyleSheet(
+            "color:#6B7280; font-size:12px; padding:0 8px;"
+        )
+        self.lb_startup_hint.setVisible(True)
+
+        # 消息中心入口（铃铛 + 未读红点）：用 SVG 图标，不依赖 emoji 字体
+        self.btn_messages = QtWidgets.QPushButton()
+        self.btn_messages.setObjectName("messagesBtn")
+        self.btn_messages.setIcon(nav_icon("bell", selected=False, size=22))
+        self.btn_messages.setIconSize(QtCore.QSize(22, 22))
+        self.btn_messages.setToolTip(self._t("消息", "Messages"))
+        self.btn_messages.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_messages.setFixedSize(32, 32)
+        self.btn_messages.setStyleSheet(
+            "QPushButton { background:transparent; border:none; padding:0; }"
+            "QPushButton:hover { background:#F3F4F6; border-radius:6px; }"
+            "QPushButton:pressed { background:#E5E7EB; border-radius:6px; }"
+        )
+        self._msg_unread_label = QtWidgets.QLabel("0", self.btn_messages)
+        self._msg_unread_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._msg_unread_label.setStyleSheet(
+            "background:#DC2626; color:#FFFFFF; border-radius:8px; min-width:16px; max-width:22px;"
+            " font-size:10px; font-weight:700; padding:0 4px;"
+        )
+        self._msg_unread_label.setVisible(False)
+        self.btn_messages.clicked.connect(self._on_click_messages_btn)
+
         self.lb_device = QtWidgets.QLabel("设备")
         self.lb_device.setStyleSheet("color:#6B7280;")
         self.lb_speed_mode = QtWidgets.QLabel("速度模式")
@@ -1824,10 +5864,12 @@ class MainWindow(QtWidgets.QMainWindow):
         top_layout.addStretch(1)
         top_layout.addWidget(self.device_conn_status, 0, QtCore.Qt.AlignCenter)
         top_layout.addStretch(1)
+        top_layout.addWidget(self.btn_messages)
         top_layout.addWidget(self.btn_auth_center)
+        top_layout.addWidget(self.lb_startup_hint)
 
-        # Left nav (collapsible: icon-only / icon + text)
-        self._nav_collapsed = False
+        # Left nav (collapsible: icon-only / icon + text)：默认收起，用户展开后记住
+        self._nav_collapsed = True
         self.nav_container = QtWidgets.QWidget()
         self.nav_container.setObjectName("navContainer")
         nav_outer = QtWidgets.QVBoxLayout(self.nav_container)
@@ -1853,7 +5895,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._nav_width_anim: Optional[QtCore.QParallelAnimationGroup] = None
         self._rebuild_main_nav_items()
         self.nav.setCurrentRow(0)
-        nav_outer.addWidget(self.btn_nav_toggle, 0, QtCore.Qt.AlignHCenter)
+        nav_outer.addWidget(self.btn_nav_toggle, 0, QtCore.Qt.AlignmentFlag.AlignRight)
         nav_outer.addWidget(self.nav, 1)
 
         # Action bar (partition ops) — mode cards + primary actions + more menu
@@ -1879,6 +5921,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_backup_write.setObjectName("dangerBtn")
         self.btn_batch_write = QtWidgets.QPushButton("批量写入")
         self.btn_batch_write.setObjectName("dangerBtn")
+        self.btn_erase = QtWidgets.QPushButton("删除分区")
+        self.btn_erase.setObjectName("dangerBtn")
+        self.btn_erase_batch = QtWidgets.QPushButton("批量删除")
+        self.btn_erase_batch.setObjectName("dangerBtn")
         self.btn_restore_backup = QtWidgets.QPushButton("从备份恢复")
         self.btn_restore_backup.setObjectName("dangerBtn")
         self.btn_read_device_info.setEnabled(True)
@@ -1886,6 +5932,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_dump_batch.setEnabled(False)
         self.btn_backup_write.setEnabled(False)
         self._set_enabled_by_license(self.btn_batch_write, False, "batch_write")
+        self.btn_erase.setEnabled(False)
+        self.btn_erase_batch.setEnabled(False)
         self.btn_restore_backup.setEnabled(False)
 
         self.btn_part_more = QtWidgets.QToolButton()
@@ -1897,56 +5945,78 @@ class MainWindow(QtWidgets.QMainWindow):
         self._act_check_all = self._part_more_menu.addAction("全选")
         self._act_check_invert = self._part_more_menu.addAction("反选")
         self._act_check_clear = self._part_more_menu.addAction("清空勾选")
+        self._act_backup_all = self._part_more_menu.addAction("全部备份")
+        self._act_backup_none = self._part_more_menu.addAction("全部不备份")
         self._part_more_menu.addSeparator()
         self._act_restore_backup = self._part_more_menu.addAction("从备份恢复")
         self.btn_part_more.setMenu(self._part_more_menu)
         self._act_check_all.triggered.connect(self.on_check_all_partitions)
         self._act_check_invert.triggered.connect(self.on_check_invert_partitions)
         self._act_check_clear.triggered.connect(self.on_check_clear_partitions)
+        self._act_backup_all.triggered.connect(self.on_backup_all_partitions)
+        self._act_backup_none.triggered.connect(self.on_backup_none_partitions)
         self._act_restore_backup.triggered.connect(self.on_restore_from_backup)
         # Keep legacy buttons for enable/state plumbing; hide from layout
         for _b in (self.btn_check_all, self.btn_check_invert, self.btn_check_clear, self.btn_restore_backup):
             _b.setVisible(False)
             _b.setParent(self)
 
-        action_bar = QtWidgets.QWidget()
-        action_layout = QtWidgets.QHBoxLayout(action_bar)
-        action_layout.setContentsMargins(0, 0, 0, 0)
-        action_layout.setSpacing(8)
-        action_layout.addWidget(self.btn_mode_single)
-        action_layout.addWidget(self.btn_mode_batch)
-        action_layout.addSpacing(8)
-        action_layout.addWidget(self.btn_dump)
-        action_layout.addWidget(self.btn_dump_batch)
-        action_layout.addWidget(self.btn_backup_write)
-        action_layout.addWidget(self.btn_batch_write)
-        action_layout.addWidget(self.btn_part_more)
-        action_layout.addStretch(1)
+        # Selection count rides the button row instead of owning a line above the table.
+        self.lb_part_sel_count = QtWidgets.QLabel("")
+        self.lb_part_sel_count.setObjectName("cardSubtitle")
+
+        action_bar = make_action_bar(
+            ActionGroup(caption=self.lb_part_sel_count),
+            ActionGroup(self.btn_mode_single, self.btn_mode_batch),
+            ActionGroup(
+                self.btn_dump,
+                self.btn_dump_batch,
+                self.btn_backup_write,
+                self.btn_batch_write,
+                self.btn_erase,
+                self.btn_erase_batch,
+                self.btn_part_more,
+            ),
+        )
 
         # Partition table
-        self.table = QtWidgets.QTableWidget(0, 11)
+        self.table = QtWidgets.QTableWidget(0, 12)
         self.table.setHorizontalHeaderLabels(
-            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "读出状态", "文件路径", "写入状态"]
+            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "读出状态", "文件路径", "写入状态", "备份"]
         )
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.cellClicked.connect(self.on_partition_table_cell_clicked)
+        # The row-number gutter duplicates the "#" column; keep only the latter.
+        self.table.verticalHeader().setVisible(False)
+        self.table.setIconSize(QtCore.QSize(PARTITION_DOT_SIZE, PARTITION_DOT_SIZE))
+        self.table.setItemDelegateForColumn(self.COL_CHECK, _PartCheckDelegate(self.table))
+        self.table.setItemDelegateForColumn(self.COL_TYPEGUID, _PartBadgeDelegate(self.table))
+        self.table._after_part_check_toggled = self._refresh_partition_selection_count
         self.table.setColumnWidth(self.COL_CHECK, 52)
+        self.table.setColumnWidth(self.COL_BACKUP, 52)
 
         # Log view (dark console style; see QTextEdit#taskLogView in app.qss)
         self.log = QtWidgets.QTextEdit()
         self.log.setObjectName("taskLogView")
         self.log.setReadOnly(True)
         self.log.document().setMaximumBlockCount(5000)
-        self.progress = QtWidgets.QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress_label = QtWidgets.QLabel(self._t("进度: 0%  速度: 0 KB/s  预计剩余: --  阶段: -", "Progress: 0%  Speed: 0 KB/s  ETA: --  Stage: -"))
-        self.status_label = QtWidgets.QLabel("状态: 空闲")
-        self.btn_abort_task = QtWidgets.QPushButton("中止任务")
-        self.btn_abort_task.setEnabled(False)
+        # Primary task meter. It used to be mounted in the footer's「任务队列」tab; the
+        # tab now shows prototype-style task rows (name / progress / result), so this
+        # frame stays unmounted and only holds the primary meter channel. The aliases
+        # keep the ~40 existing call sites (setValue / setText / setEnabled) unchanged,
+        # and the visible copies are the per-page mirrors plus the task rows.
+        self._primary_meter = TaskMeter(self, mirror=False, parent=self)
+        self._primary_meter.hide()
+        self.progress = self._primary_meter.progress
+        # Legacy aliases (kept because ~40 call sites write through them):
+        #   progress_label  -> the meter's structured summary (setText still parses)
+        #   status_label    -> the status pill
+        self.progress_label = self._primary_meter.lb_text
+        self.status_label = self._primary_meter.lb_status
+        self.btn_abort_task = self._primary_meter.btn_abort
 
         # 全盘读写页面
         self.mem_page = QtWidgets.QWidget()
@@ -1958,61 +6028,99 @@ class MainWindow(QtWidgets.QMainWindow):
         mem_card_lay = QtWidgets.QVBoxLayout(mem_card)
         mem_card_lay.setContentsMargins(16, 16, 16, 16)
         mem_card_lay.setSpacing(12)
-        mem_title = QtWidgets.QLabel(self._t("全盘读写", "Full Disk I/O"))
+        mem_title = QtWidgets.QLabel("全盘读写")
         mem_title.setObjectName("cardTitle")
+        self._reg_text(mem_title, "全盘读写", "Full Disk I/O")
         mem_card_lay.addWidget(mem_title)
-        mem_btn_row = QtWidgets.QHBoxLayout()
-        self.btn_mem_read = QtWidgets.QPushButton("全盘读取")
+        self.btn_mem_read = QtWidgets.QPushButton(self._t("全盘读取", "Read Disk"))
         self.btn_mem_read.setObjectName("primaryBtn")
-        self.btn_mem_write = QtWidgets.QPushButton("全盘写入")
+        self.btn_mem_write = QtWidgets.QPushButton(self._t("全盘写入", "Write Disk"))
         self.btn_mem_write.setObjectName("dangerBtn")
         self.btn_mem_read.setEnabled(False)
         self.btn_mem_write.setEnabled(False)
-        mem_btn_row.addWidget(self.btn_mem_read)
-        mem_btn_row.addWidget(self.btn_mem_write)
+        mem_btn_row = QtWidgets.QHBoxLayout()
+        mem_btn_row.setContentsMargins(0, 2, 0, 2)
+        mem_btn_row.setSpacing(0)
+        # Two primary actions share a group; nothing else competes for this row.
+        mem_btn_row.addWidget(ActionGroup(self.btn_mem_read, self.btn_mem_write))
         mem_btn_row.addStretch(1)
         mem_card_lay.addLayout(mem_btn_row)
 
         form_mem = QtWidgets.QFormLayout()
-        form_mem.setSpacing(10)
+        form_mem.setSpacing(12)
         # macOS Aqua defaults: form is HCenter + FieldsStayAtSizeHint, so the
         # block floats in the upper-right of the card. Force Windows-like fill.
         form_mem.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form_mem.setFormAlignment(
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop
         )
-        form_mem.setLabelAlignment(
-            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
-        )
-        file_wrap = QtWidgets.QWidget()
-        row_file = QtWidgets.QHBoxLayout(file_wrap)
-        row_file.setContentsMargins(0, 0, 0, 0)
+        form_mem.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        row_file = QtWidgets.QHBoxLayout()
         row_file.setSpacing(8)
         self.le_mem_file = QtWidgets.QLineEdit()
-        self.le_mem_file.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
-        )
         self.btn_mem_browse = QtWidgets.QPushButton("浏览文件")
         self.btn_mem_browse.setObjectName("ghostBtn")
+        self._reg_text(self.btn_mem_browse, "浏览文件", "Browse")
         row_file.addWidget(self.le_mem_file, 1)
         row_file.addWidget(self.btn_mem_browse)
-        form_mem.addRow("文件路径：", file_wrap)
+        form_mem.addRow(
+            self._reg_text(QtWidgets.QLabel(), "文件路径：", "File path:"), row_file
+        )
         self.le_mem_offset = QtWidgets.QLineEdit("0x0")
         self.le_mem_length = QtWidgets.QLineEdit("0x0")
-        for _le in (self.le_mem_offset, self.le_mem_length):
-            _le.setSizePolicy(
-                QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
-            )
-        form_mem.addRow("起始地址(hex)：", self.le_mem_offset)
-        form_mem.addRow("长度(hex)：", self.le_mem_length)
+        form_mem.addRow(
+            self._reg_text(QtWidgets.QLabel(), "起始地址(hex)：", "Start offset (hex):"),
+            self.le_mem_offset,
+        )
+        form_mem.addRow(
+            self._reg_text(QtWidgets.QLabel(), "长度(hex)：", "Length (hex):"),
+            self.le_mem_length,
+        )
         self.cb_mem_verify = QtWidgets.QCheckBox("写后校验（SHA256）")
         self.cb_mem_dry = QtWidgets.QCheckBox("dry-run（只预演，不写盘）")
         self.cb_mem_dry.setChecked(True)
-        form_mem.addRow("校验：", self.cb_mem_verify)
-        form_mem.addRow("安全：", self.cb_mem_dry)
+        # Checkboxes carry their own text, so register them directly (not a caption).
+        self._reg_text(self.cb_mem_verify, "写后校验（SHA256）", "Verify after write (SHA256)")
+        self._reg_text(self.cb_mem_dry, "dry-run（只预演，不写盘）", "dry-run (preview only)")
+        form_mem.addRow(
+            self._reg_text(QtWidgets.QLabel(), "校验：", "Verify:"), self.cb_mem_verify
+        )
+        form_mem.addRow(
+            self._reg_text(QtWidgets.QLabel(), "安全：", "Safety:"), self.cb_mem_dry
+        )
         mem_card_lay.addLayout(form_mem)
-        mem_layout.addWidget(mem_card)
-        mem_layout.addStretch(1)
+        # Metric tiles (prototype FullDisk grid): the same numbers the footer shows,
+        # but big enough to read at a glance while a long transfer runs.
+        mem_metrics = QtWidgets.QHBoxLayout()
+        mem_metrics.setSpacing(8)
+        self.mem_metric_labels: Dict[str, QtWidgets.QLabel] = {}
+        for key, title_zh, title_en in (
+            ("elapsed", "已用时间", "Elapsed"),
+            ("remaining", "剩余", "Remaining"),
+            ("processed", "已处理", "Processed"),
+        ):
+            tile = QtWidgets.QFrame()
+            tile.setObjectName("metricTile")
+            tile_lay = QtWidgets.QVBoxLayout(tile)
+            tile_lay.setContentsMargins(12, 8, 12, 8)
+            tile_lay.setSpacing(2)
+            cap = QtWidgets.QLabel(title_zh)
+            cap.setObjectName("metricCaption")
+            self._reg_text(cap, title_zh, title_en)
+            val = QtWidgets.QLabel("--")
+            val.setObjectName("metricValue")
+            tile_lay.addWidget(cap)
+            tile_lay.addWidget(val)
+            self.mem_metric_labels[key] = val
+            mem_metrics.addWidget(tile, 1)
+        mem_card_lay.addLayout(mem_metrics)
+        # Scrollable card: the form + tiles are taller than a 720p window, and a
+        # scroll area keeps the page's minimum height from starving the log footer.
+        mem_layout.addWidget(_make_scroll_area(mem_card), 1)
+        # The meter is pinned below the scroll area so progress stays visible while
+        # the operator scrolls the form.
+        self.mem_meter = TaskMeter(self, mirror=True)
+        mem_layout.addWidget(self.mem_meter)
 
         # 读取设备（独立整页，与分区表分离）
         self.device_page = QtWidgets.QWidget()
@@ -2040,17 +6148,77 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lb_device_page_intro = QtWidgets.QLabel("")
         self.lb_device_page_intro.setObjectName("cardSubtitle")
         self.lb_device_page_intro.setWordWrap(True)
+        # Toolbar (assembled after the buttons exist, below).
         device_toolbar = QtWidgets.QHBoxLayout()
         device_toolbar.setContentsMargins(0, 4, 0, 0)
-        device_toolbar.addWidget(self.btn_read_device_info)
-        device_toolbar.addWidget(self.btn_detect_gpt)
-        device_toolbar.addWidget(self.lb_gpt_detect_status, 1)
+        device_toolbar.setSpacing(0)
+        self.btn_disconnect_device = QtWidgets.QPushButton("断开设备")
+        self.btn_disconnect_device.setObjectName("ghostBtn")
+        self._reg_text(self.btn_disconnect_device, "断开设备", "Disconnect")
+        self.btn_disconnect_device.setToolTip(
+            self._t(
+                "安全断开：刷写缓存、卸载卷并使磁盘离线，之后再拔线更安全。",
+                "Safe disconnect: flush cache, unmount volumes and take the disk offline before unplugging.",
+            )
+        )
+        self.btn_disconnect_device.clicked.connect(self.on_disconnect_device)
+        # Toolbar: primary device actions grouped left, disconnect set apart, and the
+        # detect status on its own line below (word-wrapped text sharing the row used
+        # to squeeze the buttons and clip at narrow widths).
+        device_toolbar.addWidget(ActionGroup(self.btn_read_device_info, self.btn_detect_gpt))
+        device_toolbar.addSpacing(18)
+        device_toolbar.addWidget(self.btn_disconnect_device)
         device_toolbar.addStretch(1)
+        # Drive-letter hiding controls live in Settings → Preferences now; they are
+        # created here so their state/status plumbing keeps a single home.
+        self.cb_hide_drive_letters = QtWidgets.QCheckBox(
+            self._t("插入烧录器时自动隐藏盘符", "Auto-hide reader drive letters")
+        )
+        self.cb_hide_drive_letters.setToolTip(
+            self._t(
+                "仅对识别出的烧录器磁盘移除盘符（需要管理员权限）；其他磁盘不受影响，拔出后自动恢复。",
+                "Remove drive letters only for the detected reader disk (requires admin); other disks are untouched and letters are restored on unplug.",
+            )
+        )
+        self.cb_hide_drive_letters.toggled.connect(self.on_toggle_hide_drive_letters)
+        # Reflect the in-memory default now; _load_ui_preferences_async re-syncs it
+        # from QSettings on the UI thread once loaded.
+        self.cb_hide_drive_letters.blockSignals(True)
+        self.cb_hide_drive_letters.setChecked(bool(self._hide_letters_auto))
+        self.cb_hide_drive_letters.blockSignals(False)
+        self.cb_hide_drive_letters.setParent(self)
+        self.cb_hide_drive_letters.hide()
+        self.lb_hide_letters_status = QtWidgets.QLabel("")
+        self.lb_hide_letters_status.setObjectName("cardSubtitle")
+        self.lb_hide_letters_status.setParent(self)
+        self.lb_hide_letters_status.hide()
+        self.btn_restore_drive_letters = QtWidgets.QPushButton(self._t("恢复盘符", "Restore letters"))
+        self.btn_restore_drive_letters.setObjectName("ghostBtn")
+        self.btn_restore_drive_letters.clicked.connect(self.on_restore_drive_letters)
+        self.btn_restore_drive_letters.setParent(self)
+        self.btn_restore_drive_letters.hide()
         summary_lay.addWidget(self.lb_device_summary_title)
         summary_lay.addWidget(self.lb_device_summary_sub)
         summary_lay.addWidget(self.device_u3_badge_host, 0, QtCore.Qt.AlignLeft)
         summary_lay.addWidget(self.lb_device_page_intro)
+        # 认出型号之后再给购买入口：这时用户知道自己在用什么，也最可能想加购配件。
+        self.device_buy_row = QtWidgets.QWidget()
+        self.device_buy_row.setObjectName("deviceBuyRow")
+        buy_row_lay = QtWidgets.QHBoxLayout(self.device_buy_row)
+        buy_row_lay.setContentsMargins(0, 0, 0, 0)
+        buy_row_lay.setSpacing(8)
+        self.btn_device_buy = QtWidgets.QPushButton("")
+        self.btn_device_buy.setObjectName("linkBtn")
+        self.btn_device_buy.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_device_buy.clicked.connect(lambda: self._open_shop_url(SHOP_EMMC_U3_PLUS_URL))
+        buy_row_lay.addWidget(self.btn_device_buy)
+        buy_row_lay.addStretch(1)
+        self.device_buy_row.setVisible(False)
+        summary_lay.addWidget(self.device_buy_row)
         summary_lay.addLayout(device_toolbar)
+        # Detect status gets its own row: word-wrapped text sharing a row with the
+        # buttons squeezed them and clipped on narrow windows.
+        summary_lay.addWidget(self.lb_gpt_detect_status)
 
         self.device_detail_card = QtWidgets.QFrame()
         self.device_detail_card.setObjectName("contentCard")
@@ -2067,7 +6235,55 @@ class MainWindow(QtWidgets.QMainWindow):
         detail_lay.addWidget(self.device_info_view, 1)
 
         device_layout.addWidget(self.device_summary_card)
-        device_layout.addWidget(self.device_detail_card, 1)
+        # Empty state: a centred hint + primary action, shown only while no disk is
+        # selected. The detail card stays for when a device is present.
+        self.device_empty_state = QtWidgets.QFrame()
+        self.device_empty_state.setObjectName("emptyState")
+        empty_lay = QtWidgets.QVBoxLayout(self.device_empty_state)
+        empty_lay.setContentsMargins(24, 32, 24, 32)
+        empty_lay.setSpacing(10)
+        self.lb_empty_icon = QtWidgets.QLabel()
+        self.lb_empty_icon.setObjectName("emptyStateIcon")
+        self.lb_empty_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lb_empty_title = QtWidgets.QLabel("未检测到设备")
+        self.lb_empty_title.setObjectName("emptyStateTitle")
+        self.lb_empty_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._reg_text(self.lb_empty_title, "未检测到设备", "No device detected")
+        self.lb_empty_hint = QtWidgets.QLabel("")
+        self._reg_text(
+            self.lb_empty_hint,
+            "请连接烧录器后点击扫描，或插入设备等待自动识别。",
+            "Connect the reader and scan, or plug a device in for auto-detection.",
+        )
+        self.lb_empty_hint.setObjectName("emptyStateHint")
+        self.lb_empty_hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lb_empty_hint.setWordWrap(True)
+        self.btn_empty_scan = QtWidgets.QPushButton("扫描设备")
+        self.btn_empty_scan.setObjectName("primaryBtn")
+        self._reg_text(self.btn_empty_scan, "扫描设备", "Scan devices")
+        self.btn_empty_scan.clicked.connect(self.on_scan)
+        # 没有设备正是「要不要买一台」的时刻，所以购买入口和扫描并排出现。
+        self.btn_empty_buy = QtWidgets.QPushButton("购买烧录器")
+        self.btn_empty_buy.setObjectName("ghostBtn")
+        self._reg_text(self.btn_empty_buy, "购买烧录器", "Buy a programmer")
+        self.btn_empty_buy.setToolTip(
+            self._t("打开官方商城查看 EMMC U3 PLUS 烧录器", "Open the official shop to view the EMMC U3 PLUS reader")
+        )
+        self.btn_empty_buy.clicked.connect(lambda: self._open_shop_url(SHOP_EMMC_U3_PLUS_URL))
+        empty_btn_row = QtWidgets.QHBoxLayout()
+        empty_btn_row.addStretch(1)
+        empty_btn_row.addWidget(self.btn_empty_scan)
+        empty_btn_row.addWidget(self.btn_empty_buy)
+        empty_btn_row.addStretch(1)
+        empty_lay.addWidget(self.lb_empty_icon)
+        empty_lay.addWidget(self.lb_empty_title)
+        empty_lay.addWidget(self.lb_empty_hint)
+        empty_lay.addLayout(empty_btn_row)
+        device_layout.addWidget(self.device_empty_state)
+        # The detail card is tall enough to pin the whole stack's minimum height, which
+        # is what used to starve the log footer. A scroll area collapses that minimum.
+        self.device_detail_scroll = _make_scroll_area(self.device_detail_card)
+        device_layout.addWidget(self.device_detail_scroll, 1)
 
         # 右侧堆叠区域：读取设备 / 分区操作 / 全盘读写 / 应用管理
         self.partition_page = QtWidgets.QWidget()
@@ -2087,7 +6303,14 @@ class MainWindow(QtWidgets.QMainWindow):
         part_toolbar.addStretch(1)
         part_card_lay.addLayout(part_toolbar)
         part_card_lay.addWidget(action_bar)
+        # Selection count lives in the action row (see action_layout); the meter sits
+        # below the table so it never squeezes the partition list.
+        self.part_map = PartitionMapBar()
+        self.part_map.selectionChanged.connect(lambda name: self._on_part_map_toggled(self.table, name))
+        part_card_lay.addWidget(self.part_map)
         part_card_lay.addWidget(self.table, 1)
+        self.part_meter = TaskMeter(self, mirror=True)
+        part_card_lay.addWidget(self.part_meter)
         part_layout.addWidget(part_card, 1)
 
         # 镜像提取页：全盘镜像文件上的 GPT 分区分析与读写（独立于物理盘分区表）
@@ -2165,19 +6388,20 @@ class MainWindow(QtWidgets.QMainWindow):
             _b.setVisible(False)
             _b.setParent(self)
 
-        image_action_bar = QtWidgets.QWidget()
-        image_action_layout = QtWidgets.QHBoxLayout(image_action_bar)
-        image_action_layout.setContentsMargins(0, 0, 0, 0)
-        image_action_layout.setSpacing(8)
-        image_action_layout.addWidget(self.btn_img_mode_single)
-        image_action_layout.addWidget(self.btn_img_mode_batch)
-        image_action_layout.addSpacing(8)
-        image_action_layout.addWidget(self.btn_img_dump)
-        image_action_layout.addWidget(self.btn_img_dump_batch)
-        image_action_layout.addWidget(self.btn_img_backup_write)
-        image_action_layout.addWidget(self.btn_img_batch_write)
-        image_action_layout.addWidget(self.btn_img_more)
-        image_action_layout.addStretch(1)
+        # Selection count rides the button row instead of owning a line above the table.
+        self.lb_img_part_sel_count = QtWidgets.QLabel("")
+        self.lb_img_part_sel_count.setObjectName("cardSubtitle")
+        image_action_bar = make_action_bar(
+            ActionGroup(caption=self.lb_img_part_sel_count),
+            ActionGroup(self.btn_img_mode_single, self.btn_img_mode_batch),
+            ActionGroup(
+                self.btn_img_dump,
+                self.btn_img_dump_batch,
+                self.btn_img_backup_write,
+                self.btn_img_batch_write,
+                self.btn_img_more,
+            ),
+        )
         img_card_lay.addWidget(image_action_bar)
 
         self.image_table = QtWidgets.QTableWidget(0, 11)
@@ -2189,13 +6413,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.image_table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.image_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.image_table.cellClicked.connect(self.on_image_partition_table_cell_clicked)
+        self.image_table.verticalHeader().setVisible(False)
+        self.image_table.setIconSize(QtCore.QSize(PARTITION_DOT_SIZE, PARTITION_DOT_SIZE))
+        self.image_table.setItemDelegateForColumn(self.COL_CHECK, _PartCheckDelegate(self.image_table))
+        self.image_table.setItemDelegateForColumn(self.COL_TYPEGUID, _PartBadgeDelegate(self.image_table))
         self.image_table.setColumnWidth(self.COL_CHECK, 52)
         self.image_table.setAlternatingRowColors(True)
         self.table.setAlternatingRowColors(True)
+        self.img_part_map = PartitionMapBar()
+        self.img_part_map.selectionChanged.connect(
+            lambda name: self._on_part_map_toggled(self.image_table, name)
+        )
+        img_card_lay.addWidget(self.img_part_map)
         img_card_lay.addWidget(self.image_table, 1)
+        # Meter below the table so it never squeezes the partition list.
+        self.img_part_meter = TaskMeter(self, mirror=True)
+        img_card_lay.addWidget(self.img_part_meter)
         img_part_layout.addWidget(img_card, 1)
 
         self.stack = QtWidgets.QStackedWidget()
+        # QSplitter's hard floor is a child's minimumSizeHint, and QStackedWidget takes
+        # the tallest page's (measured 477px from the full-disk page). Every page is now
+        # scrollable, so claim a small explicit floor and let the log footer breathe.
+        self.stack.setMinimumHeight(300)
         self.stack.addWidget(self.device_page)  # index 0
         self.stack.addWidget(self.partition_page)  # index 1
         self.stack.addWidget(self.image_partition_page)  # index 2
@@ -2249,29 +6489,131 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.stack.addWidget(self._file_graph_placeholder)  # index 5
 
+        # 十六进制查看页 / 好友页都追加在末尾：不要在启动期写死索引，页序会在
+        # `_swap_stack_page` 与懒加载时变化，导航一律按控件解析。
+        self.hex_page = HexViewPage(self)
+        self.stack.addWidget(self.hex_page)
+
+        # 好友列表页（占 nav 索引 6）
+        from ui.messages_page import FriendsPage  # 局部 import 避免循环依赖
+
+        def _msg_host_ctx() -> Dict[str, Any]:
+            return self._host_ctx_for_messages()
+
+        self._friends_page: "FriendsPage | None" = None
+        self._msg_unread = {"system": 0, "peer": 0}
+        # 消息抽屉（铃铛点出）
+        from ui.messages_page import MessagesDrawer
+        self._msg_drawer = MessagesDrawer(
+            host_ctx_fn=_msg_host_ctx,
+            lang_zh=lambda: self._lang == LANG_ZH,
+            t_fn=self._t,
+            parent=self,
+        )
+        self._msg_drawer.open_chat.connect(self._on_drawer_open_chat)
+        self._msg_drawer.unread_changed.connect(self._sync_messages_unread)
+        # 维护已打开的聊天弹窗
+        self._open_chats: Dict[str, "ChatDialog"] = {}
+
         self._task_footer = QtWidgets.QWidget()
         self._task_footer.setObjectName("taskFooter")
         task_footer_layout = QtWidgets.QVBoxLayout(self._task_footer)
         task_footer_layout.setContentsMargins(12, 8, 12, 8)
         task_footer_layout.setSpacing(4)
-        task_footer_layout.addWidget(self.progress)
-        task_footer_layout.addWidget(self.progress_label)
-        task_footer_layout.addWidget(self.status_label)
-        self.btn_abort_task.setObjectName("dangerBtn")
-        task_footer_layout.addWidget(self.btn_abort_task)
-        self.lb_log = QtWidgets.QLabel(self._t("日志：", "Log:"))
-        self.lb_log.setObjectName("taskLogLabel")
-        self.lb_log.setStyleSheet("color:#9CA3AF;")
-        task_footer_layout.addWidget(self.lb_log)
-        task_footer_layout.addWidget(self.log, 1)
 
-        self._right_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        # Log / task-queue tabs (prototype LogPanel): the footer is tabs only. The
+        # progress numbers live on each operation page's meter and inside each task
+        # row; the queue tab is a list, not a second operation page.
+        self.footer_tabs = QtWidgets.QTabWidget()
+        self.footer_tabs.setObjectName("footerTabs")
+        self.footer_tabs.setDocumentMode(True)
+        # QSS cannot suppress QTabBar's base line, and it rendered as a #BCBCBC rule
+        # right under the tab row. It sat next to the splitter handle and the footer's
+        # border-top, so the footer looked like three stacked horizontal lines.
+        self.footer_tabs.tabBar().setDrawBase(False)
+        log_page = QtWidgets.QWidget()
+        log_page_lay = QtWidgets.QVBoxLayout(log_page)
+        # 8px top: in document mode the page rect starts *inside* the tab bar, and the
+        # 26px corner action (log clear) ends ~3px below that line — 4px of margin left
+        # it overlapping the dark log view.
+        log_page_lay.setContentsMargins(0, 8, 0, 0)
+        log_page_lay.setSpacing(4)
+        # No「日志：」caption: the tab already says「日志」and the line cost 16px of log.
+        log_page_lay.addWidget(self.log, 1)
+        self.footer_tabs.addTab(log_page, self._t("日志", "Log"))
+
+        task_page = QtWidgets.QWidget()
+        task_page_lay = QtWidgets.QVBoxLayout(task_page)
+        task_page_lay.setContentsMargins(0, 4, 0, 0)
+        task_page_lay.setSpacing(0)
+        # The task tab is the list only (prototype LogPanel): each row carries its own
+        # name / progress / result. No summary header row and no queue-wide meter — a
+        # second copy of the operation-page progress card is what made this tab read
+        # like another operation page.
+        self.task_queue_list = QtWidgets.QListWidget()
+        self.task_queue_list.setObjectName("taskQueueList")
+        self.task_queue_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
+        self.task_queue_list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        # Empty state: a blank grey list is indistinguishable from a broken panel, and
+        # the queue only fills up once an operation runs. Say so instead of showing
+        # nothing — first-run users read the empty tab as「任务队列不显示」.
+        self.task_empty_hint = self._reg_text(
+            QtWidgets.QLabel(""),
+            "任务队列为空。\n执行读取 / 写入 / 导出等操作后，这里会按任务列出名称、进度与结果。",
+            "The task queue is empty.\nRun a read, write or export and each task is listed "
+            "here with its name, progress and result.",
+        )
+        self.task_empty_hint.setObjectName("taskEmptyHint")
+        self.task_empty_hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.task_empty_hint.setWordWrap(True)
+        task_page_lay.addWidget(self.task_queue_list, 1)
+        task_page_lay.addWidget(self.task_empty_hint, 1)
+        self.task_empty_hint.setVisible(True)
+        self.task_queue_list.setVisible(False)
+        self.footer_tabs.addTab(task_page, self._t("任务队列", "Tasks"))
+        # Log clear: icon only, parked in the tab bar's corner so it shares the tab
+        # row (the prototype puts「清空」on that line). Only the log tab needs it —
+        # the queue is history and is never wiped from the UI.
+        self.btn_log_clear = QtWidgets.QToolButton()
+        self.btn_log_clear.setObjectName("iconBtn")
+        self.btn_log_clear.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.btn_log_clear.setIcon(trash_icon(size=16))
+        self.btn_log_clear.setIconSize(QtCore.QSize(16, 16))
+        self.btn_log_clear.setFixedSize(26, 26)
+        self.btn_log_clear.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_log_clear.clicked.connect(self.on_clear_log)
+        self.btn_log_clear.setToolTip(
+            self._t(
+                "清空日志内容。任务队列的执行记录不会被清除。",
+                "Clear the log contents. Task-queue history is kept.",
+            )
+        )
+        self.footer_tabs.setCornerWidget(self.btn_log_clear, QtCore.Qt.Corner.TopRightCorner)
+        self.footer_tabs.currentChanged.connect(self._sync_footer_tab_actions)
+        self._sync_footer_tab_actions()
+        task_footer_layout.addWidget(self.footer_tabs, 1)
+
+        self._right_splitter = _GripSplitter(QtCore.Qt.Vertical)
         self._right_splitter.setChildrenCollapsible(False)
+        # 10px: the handle paints a 1px rule plus a grip, and a 6px strip is too thin
+        # to look like something you can grab.
+        self._right_splitter.setHandleWidth(10)
         self._right_splitter.addWidget(self.stack)
         self._right_splitter.addWidget(self._task_footer)
         self._right_splitter.setStretchFactor(0, 1)
         self._right_splitter.setStretchFactor(1, 0)
+        # The footer must keep enough room for the log / task queue tabs. A minimum
+        # height here (plus the small page minimums) keeps it on screen at the
+        # default 1100x720 instead of being squeezed to nothing. 140 (not 170):
+        # the progress row moved into the tab, so the chrome is one line shorter.
+        self._task_footer.setMinimumHeight(140)
         self._right_splitter.setSizes([520, 200])
+        # Per-page footer heights the layout computed (hex collapses, others keep the
+        # comfortable slice). Kept in memory so a page switch does not have to re-derive
+        # them, and so the hex page's collapsed height never becomes another page's.
+        self._footer_height_memory: Dict[str, int] = {}
+        # Remember a user drag: this fires only for real moves.
+        self._right_splitter.splitterMoved.connect(self._on_footer_splitter_moved)
 
         right = QtWidgets.QWidget()
         right_layout = QtWidgets.QVBoxLayout(right)
@@ -2305,6 +6647,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_dump_batch.clicked.connect(self.on_dump_partitions_batch)
         self.btn_backup_write.clicked.connect(self.on_backup_and_write)
         self.btn_batch_write.clicked.connect(self.on_batch_write_partitions)
+        self.btn_erase.clicked.connect(self.on_erase_partition)
+        self.btn_erase_batch.clicked.connect(self.on_erase_partitions_batch)
         self.btn_restore_backup.clicked.connect(self.on_restore_from_backup)
         self.btn_mode_single.clicked.connect(self.on_mode_single_clicked)
         self.btn_mode_batch.clicked.connect(self.on_mode_batch_clicked)
@@ -2328,7 +6672,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_mem_read.clicked.connect(self.on_mem_read)
         self.btn_mem_write.clicked.connect(self.on_mem_write)
         self.nav.currentRowChanged.connect(self.on_nav_changed)
-        self.btn_abort_task.clicked.connect(self.on_abort_task)
+        # btn_abort_task is wired inside TaskMeter (the primary meter owns the click),
+        # so connecting it here too would fire the confirmation dialog twice.
         self.btn_auth_center.clicked.connect(self.on_open_auth_center)
         self.combo_speed_mode.currentIndexChanged.connect(self._save_ui_preferences)
         self.cb_mock.toggled.connect(self._save_ui_preferences)
@@ -2336,6 +6681,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_mem_dry.toggled.connect(self._save_ui_preferences)
 
         self._load_ui_preferences()
+        self._load_ui_preferences_async()
         self._rebuild_main_nav_items()
         self._sync_main_nav_frame_width()
         self._apply_operation_mode_ui()
@@ -2359,12 +6705,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._emmc_u3_status_timer.setInterval(60000)
         self._emmc_u3_status_timer.timeout.connect(self._apply_emmc_u3_menu_status)
         self._sync_hw_auto_probe_timers()
+        self._install_device_change_watch()
+        self._update_hide_letters_status()
         # Disk scan / WebEngine prewarm / first config + tool status run in BootPipeline (splash).
         QtCore.QTimer.singleShot(2500, self.run_release_self_check)
         QtCore.QTimer.singleShot(1500, self._startup_revalidate_session)
         QtCore.QTimer.singleShot(3000, lambda: self._start_update_check(silent=True))
         # Protocol version: second pass after splash config pull may have raced.
         QtCore.QTimer.singleShot(2800, lambda: self._refresh_client_config_from_backend(timeout=5))
+        # 已登录用户首屏后启动 SSE 通道（避开启动阻塞）
+        if self._auth_access_token:
+            QtCore.QTimer.singleShot(2000, self._start_sse_client)
 
     def _prewarm_webengine_pages(self) -> None:
         """Create App Management / File Graph once after startup; nav click only switches."""
@@ -2458,11 +6809,322 @@ class MainWindow(QtWidgets.QMainWindow):
             self._lang == LANG_ZH,
             self,
             cloud_ops_fn=self._file_graph_cloud_action,
+            share_ops_fn=self._file_graph_share_action,
         )
         old = self._file_graph_placeholder
         self._swap_stack_page(old, page, activate=activate)
         self._file_graph_placeholder = None  # type: ignore[assignment]
         self._file_graph_page = page
+
+    def _ensure_friends_page(self, *, activate: bool = False) -> None:
+        if self._friends_page is not None:
+            return
+        try:
+            from ui.messages_page import FriendsPage
+            page = FriendsPage(
+                host_ctx_fn=self._host_ctx_for_messages,
+                lang_zh=lambda: self._lang == LANG_ZH,
+                t_fn=self._t,
+                parent=self,
+            )
+            page.chat_requested.connect(self._open_chat_dialog)
+            page.detail_requested.connect(self._open_friend_detail)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.append_log(self._t(f"[好友] 加载失败：{e}", f"[Friends] page load failed: {e}"))
+            return
+        # Append rather than insert at a fixed index: pages added after startup
+        # (hex, then this one) do not have stable indices, and replacing index 6
+        # blindly used to delete whichever page happened to sit there.
+        self.stack.addWidget(page)
+        self._friends_page = page
+        if getattr(self, "_sse_client", None) is not None:
+            try:
+                self._sse_client.message_received.connect(page.refresh)
+            except Exception:
+                pass
+        if activate:
+            self.stack.setCurrentWidget(page)
+
+    def _host_ctx_for_messages(self) -> Dict[str, Any]:
+        return {
+            "backend_base_url": self._api_base(),
+            "access_token": self._auth_access_token or "",
+            "user_id": self._auth_user_id or "",
+            # 主窗口只维护 _auth_login_email；以前读 _auth_user_email（从未赋值）恒为空，
+            # 中栏气泡的「我」就永远没有署名。
+            "user_email": self._auth_login_email or "",
+            "user_name": self._auth_user_name or "",
+            "avatar_url": self._auth_avatar_url or "",
+            # 头像拉取/缓存由宿主统一处理（带鉴权头 + 本地缓存），子页面只给 URL。
+            "avatar_for": self._request_avatar,
+            "lang_zh": self._lang == LANG_ZH,
+            "fp": self._device_fp(),
+            # 好友页「云端数据」页签的动作都通过回调落地；不接就是点了没反应。
+            "cloud_download": self._friends_cloud_download,
+            "cloud_upload": self._friends_cloud_upload,
+            "cloud_delete": self._friends_cloud_delete,
+            "cloud_copy_from_share": self._friends_cloud_copy_from_share,
+            "pick_cloud_objects": self._friends_pick_cloud_objects,
+            "upload_file": self._friends_upload_file,
+        }
+
+    # ----- 好友页「云端数据」用到的动作 -----
+    def _friends_cloud_download(self, row: dict) -> None:
+        """把云端对象下载到本地：选目录 → 后台拉取 → 进度提示。"""
+        ref_id = str((row or {}).get("ref_id") or "")
+        if not ref_id:
+            return
+        if not self._cloud_require_login():
+            return
+        title = str((row or {}).get("title") or ref_id)
+        # 从「设置 → 路径设置」的下载目录起步，用户仍可改到别的目录。
+        start_dir = self._download_dir()
+        base = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            self._t("选择下载目录", "Choose download folder"),
+            start_dir,
+        )
+        if not base:
+            return
+        dest = _unique_path(os.path.join(base, os.path.basename(title) or ref_id))
+        client = self._cloud_client()
+
+        def _work(progress_cb=None):
+            # download_ref 的 progress_cb 是 (done, total)；传输弹窗的回调是 6 参
+            def _pc(done: int, total: int) -> None:
+                if progress_cb is not None:
+                    progress_cb(done, total, os.path.basename(dest), done, total)
+
+            return client.download_ref(ref_id, dest, progress_cb=_pc)
+
+        try:
+            self._cloud_run_with_progress(
+                self._t("下载云端文件", "Download from cloud"), _work, mode="download"
+            )
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), str(e)
+            )
+            return
+        self.append_log(self._t(f"已下载到：{dest}", f"Downloaded to: {dest}"))
+        self._refresh_friends_page()
+
+    def _friends_upload_local_paths(self, paths: List[str]) -> int:
+        """把本地文件逐个传进个人云空间，返回成功数。"""
+        client = self._cloud_client()
+        ok = 0
+        for p in paths:
+            client.upload_file(p)
+            ok += 1
+        return ok
+
+    def _friends_cloud_upload(self) -> None:
+        """选本地文件 → 上传到个人云空间 → 刷新好友页云端表。"""
+        if not self._cloud_require_login():
+            return
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, self._t("选择要上传的文件", "Choose files to upload")
+        )
+        if not paths:
+            return
+        try:
+            n = self._friends_upload_local_paths(list(paths))
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("上传失败", "Upload failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("上传失败", "Upload failed"), str(e)
+            )
+            return
+        self.append_log(self._t(f"已上传 {n} 个文件。", f"Uploaded {n} file(s)."))
+        self._refresh_friends_page()
+
+    def _friends_cloud_delete(self, row: dict) -> None:
+        """软删云端引用（进回收站 30 天），先确认。"""
+        ref_id = str((row or {}).get("ref_id") or "")
+        if not ref_id:
+            return
+        if not self._cloud_require_login():
+            return
+        title = str((row or {}).get("title") or ref_id)
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            self._t("删除云端文件", "Delete cloud file"),
+            self._t(
+                f"将把「{title}」移入回收站（30 天后彻底删除）。继续？",
+                f'Move "{title}" to the recycle bin (permanently deleted after 30 days)?',
+            ),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if ans != QtWidgets.QMessageBox.Yes:
+            return
+        try:
+            self._cloud_client().delete_ref(ref_id)
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("删除失败", "Delete failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("删除失败", "Delete failed"), str(e)
+            )
+            return
+        self.append_log(self._t(f"已移入回收站：{title}", f"Moved to recycle bin: {title}"))
+        self._refresh_friends_page()
+
+    def _friends_pick_cloud_objects(self) -> List[dict]:
+        """给「分享云端镜像」用：列出个人云空间里的活跃引用。"""
+        if not self._cloud_require_login():
+            return []
+        try:
+            data = self._cloud_client().list_vault()
+        except Exception:  # noqa: BLE001
+            return []
+        out: List[dict] = []
+        for it in (data.get("items") or []):
+            obj = it.get("object") if isinstance(it.get("object"), dict) else {}
+            ref_id = str(it.get("ref_id") or obj.get("object_id") or "")
+            if not ref_id:
+                continue
+            out.append(
+                {
+                    "ref_id": ref_id,
+                    "title": str(it.get("display_name") or it.get("logical_path") or ref_id),
+                    "size_bytes": int(obj.get("size_bytes") or it.get("size_bytes") or 0),
+                    "file_count": 1,
+                }
+            )
+        return out
+
+    def _friends_upload_file(self, path: str) -> str:
+        """好友页发本地文件前先传云端，返回 ref_id（失败返回空串）。"""
+        try:
+            res = self._cloud_client().upload_file(path)
+        except Exception:  # noqa: BLE001
+            return ""
+        return str((res or {}).get("ref_id") or (res or {}).get("id") or "")
+
+    def _friends_cloud_copy_from_share(self, row: dict) -> None:
+        """把好友分享的对象保存到自己的云盘：服务端复制，客户端零上下行流量。
+
+        配额仍按接收方记账（副本会在你的云空间里占一份），但字节从不经过本机，
+        OSS 也不产生公网流量费。
+        """
+        row = row or {}
+        ref_id = str(row.get("ref_id") or "")
+        raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+        entity_id = str(raw.get("entity_id") or "")
+        if not ref_id and not entity_id:
+            return
+        if not self._cloud_require_login():
+            return
+        title = str(row.get("title") or ref_id or entity_id)
+        size_text = str(row.get("size_text") or "")
+        detail = f"{title}" + (f"（{size_text}）" if size_text else "")
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            self._t("保存到我的云盘", "Save to my cloud"),
+            self._t(
+                f"将把「{detail}」复制到你的云空间。\n\n"
+                "复制在服务端完成，不消耗你的下载/上传流量；但副本会占用你的云空间配额。继续？",
+                f'Copy "{detail}" into your cloud space?\n\n'
+                "The copy happens server-side, so it uses no download/upload bandwidth, "
+                "but the copy counts against your cloud quota. Continue?",
+            ),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.Yes,
+        )
+        if ans != QtWidgets.QMessageBox.Yes:
+            return
+        client = self._cloud_client()
+        try:
+            res = client.copy_from_share(ref_id=ref_id, entity_id=entity_id)
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("保存失败", "Save failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("保存失败", "Save failed"), str(e)
+            )
+            return
+        count = int((res or {}).get("count") or 0)
+        self.append_log(
+            self._t(
+                f"已保存 {count} 个对象到我的云盘（服务端复制，零流量）。",
+                f"Saved {count} object(s) to your cloud (server-side copy, no bandwidth).",
+            )
+        )
+        self._refresh_friends_page()
+
+    def _refresh_friends_page(self) -> None:
+        fp = getattr(self, "_friends_page", None)
+        if fp is not None:
+            try:
+                fp.refresh()
+            except Exception:
+                pass
+
+    def _on_drawer_open_chat(self, payload: dict) -> None:
+        self._open_chat_dialog(payload)
+
+    def _open_chat_dialog(self, payload: dict) -> None:
+        if not payload:
+            return
+        from ui.messages_page import ChatDialog
+
+        key = str(payload.get("peer_id") or payload.get("peer_email") or "")
+        if key and key in self._open_chats:
+            dlg = self._open_chats[key]
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        dlg = ChatDialog(
+            peer_payload=payload,
+            host_ctx_fn=self._host_ctx_for_messages,
+            lang_zh=lambda: self._lang == LANG_ZH,
+            t_fn=self._t,
+            parent=self,
+        )
+        if key:
+            self._open_chats[key] = dlg
+        if getattr(self, "_sse_client", None) is not None:
+            try:
+                self._sse_client.message_received.connect(dlg.on_sse_event)
+            except Exception:
+                pass
+        dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dlg.read_done.connect(self._sync_messages_unread)
+        dlg.destroyed.connect(lambda _=None, k=key: self._open_chats.pop(k, None))
+        dlg.show()
+
+    def _open_friend_detail(self, payload: dict) -> None:
+        if not payload:
+            return
+        from ui.messages_page import FriendDetailDialog
+        dlg = FriendDetailDialog(
+            peer_payload=payload,
+            host_ctx_fn=self._host_ctx_for_messages,
+            lang_zh=lambda: self._lang == LANG_ZH,
+            t_fn=self._t,
+            parent=self,
+        )
+        dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dlg.show()
+
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
@@ -2471,6 +7133,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if not hasattr(self, "_device_conn_poll_timer"):
             return
         if self.isActiveWindow():
+            # 回到前台：撤掉任务栏闪烁（提醒的目的已经达到）。
+            try:
+                self._notifier.clear()
+            except Exception:
+                pass
             self._device_conn_poll_active = True
             self._device_conn_poll_timer.setInterval(15000 if self.current_disk() else 30000)
             if not self._device_conn_poll_timer.isActive():
@@ -2504,6 +7171,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.on_mipi_tester_plus, QtCore.Qt.ConnectionType.QueuedConnection
         )
         self.menu_tools.addAction(self.act_mipi_tester)
+        self.menu_tools.addSeparator()
+        # 产品本身也是销售工具：工具菜单是最自然的「去看看」入口。
+        self.act_tool_shop = QtGui.QAction("工具商店…", self)
+        self.act_tool_shop.triggered.connect(
+            lambda: self._open_shop_url(SHOP_HOME_URL), QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.menu_tools.addAction(self.act_tool_shop)
 
         self.menu_help = self.menuBar().addMenu("帮助")
         self.act_check_update = QtGui.QAction("检查更新", self)
@@ -2540,6 +7214,64 @@ class MainWindow(QtWidgets.QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "btn_auth_center") and self._auth_access_token:
             self._refresh_auth_account_button()
+        self._apply_footer_splitter_ratio()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self._apply_footer_splitter_ratio()
+
+    def _apply_footer_splitter_ratio(self) -> None:
+        """Give the log/task footer its height on first layout and after resizes.
+
+        The splitter's initial ``setSizes([520, 200])`` is fine at 720p but a short
+        window would starve the footer, so size it against the real body height once.
+        Later resizes only enforce the footer's minimum, so a user drag survives.
+
+        A **saved** split always wins over the computed ratio: the operator dragged
+        the divider to a height they want, and opening the app at that height is the
+        whole point of remembering it.
+        """
+        sp = getattr(self, "_right_splitter", None)
+        if sp is None or sp.count() < 2:
+            return
+        if not self._task_footer.isVisible():
+            return
+        total = sp.height()
+        if total <= 0:
+            return
+        footer_floor = self._footer_floor()
+        if not getattr(self, "_footer_split_applied", False):
+            if self._restore_footer_split():
+                self._footer_split_applied = True
+                return
+            # "Comfortable" means the dark log view shows ~9 lines. The stack's own
+            # minimum is now a small explicit floor, so this is actually reachable.
+            footer = self._default_footer_height()
+            if footer <= 0 or footer >= total:
+                return
+            self._footer_split_applied = True
+            sp.setSizes([total - footer, footer])
+            return
+        cur = sp.sizes()
+        if len(cur) != 2:
+            return
+        if cur[1] < footer_floor and total > footer_floor + 120:
+            sp.setSizes([total - footer_floor, footer_floor])
+
+    @QtCore.Slot(int, int)
+    def _on_footer_splitter_moved(self, _pos: int, _index: int) -> None:
+        """Persist a **user** drag only.
+
+        ``QSplitter`` also emits this for its own layout-driven moves (the first show
+        resizes the splitter, Qt re-distributes the rows, the handle "moves"). Persisting
+        those stored 170 instead of the operator's 240 and every re-apply then restored
+        the wrong height. A real drag has the left button held, so that is the test.
+        """
+        if getattr(self, "_applying_footer_split", False):
+            return
+        if not (QtWidgets.QApplication.mouseButtons() & QtCore.Qt.MouseButton.LeftButton):
+            return
+        self._persist_footer_split()
 
     @QtCore.Slot()
     def on_about(self):
@@ -2584,7 +7316,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_check_silent = bool(silent)
         if not silent:
             self.statusBar().showMessage(self._t("正在检查更新…", "Checking for updates…"), 0)
-        thread = QtCore.QThread(self)
+        thread = QtCore.QThread()
+        hold_bg_thread(thread)
         worker = desktop_updater.ManifestCheckWorker(
             channel,
             APP_VERSION,
@@ -2597,6 +7330,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def _cleanup_check() -> None:
             self._update_check_worker = None
             if self._update_check_thread is not None:
+                release_bg_thread(self._update_check_thread)
                 self._update_check_thread.deleteLater()
                 self._update_check_thread = None
 
@@ -2687,6 +7421,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def _on_install() -> None:
             path = cached or desktop_updater.cached_installer_path(USER_DATA_DIR, manifest) or ""
             self._update_installer_path = path
+            # Ready dialog already offers the two clear actions — launch and quit.
             self._launch_update_installer(path, quit_after=not platform_paths.is_macos())
 
         def _on_later() -> None:
@@ -2737,7 +7472,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_installer_path = dest
         self._update_busy = True
 
-        thread = QtCore.QThread(self)
+        thread = QtCore.QThread()
+        hold_bg_thread(thread)
         worker = desktop_updater.DownloadWorker(
             manifest.download_url,
             dest,
@@ -2752,6 +7488,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def _cleanup_dl() -> None:
             self._update_dl_worker = None
             if self._update_dl_thread is not None:
+                release_bg_thread(self._update_dl_thread)
                 self._update_dl_thread.deleteLater()
                 self._update_dl_thread = None
 
@@ -2821,6 +7558,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def _on_update_dl_install(self) -> None:
+        # Progress dialog primary button already says close-and-install.
         self._launch_update_installer(self._update_installer_path, quit_after=not platform_paths.is_macos())
 
     @QtCore.Slot()
@@ -3158,6 +7896,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     ic_lbl.setPixmap(u3_ico.pixmap(28, 28))
                 title_row.addWidget(ic_lbl, 0, QtCore.Qt.AlignTop)
                 title_row.addLayout(title_col, 1)
+                # 这是 U3 PLUS 专属页面：购买入口就该在这里，而不是只藏在菜单里。
+                self.btn_u3_shop = QtWidgets.QPushButton(host._t("购买 U3 PLUS", "Buy U3 PLUS"))
+                self.btn_u3_shop.setObjectName("EmmcU3ShopButton")
+                self.btn_u3_shop.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                self.btn_u3_shop.setToolTip(
+                    host._t("打开官方商城的 EMMC U3 PLUS 产品页", "Open the EMMC U3 PLUS product page in the official shop")
+                )
+                self.btn_u3_shop.clicked.connect(lambda: host._open_shop_url(SHOP_EMMC_U3_PLUS_URL))
+                title_row.addWidget(self.btn_u3_shop, 0, QtCore.Qt.AlignVCenter)
 
                 tabs = QtWidgets.QTabWidget()
                 tabs.setObjectName("EmmcU3Tabs")
@@ -3217,8 +7964,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 up_lay.setSpacing(10)
                 up_tip = QtWidgets.QLabel(
                     host._t(
-                        "「开始升级（厂商工具）」在拓展包就绪后即可使用（不必等检测/预检）。写入 dno 后启动 FWUpgradeTool，并监控进度与复检；检测/预检仅作状态参考。",
-                        "Start Upgrade (Vendor) is available once the package is ready (no need to wait for detect/preflight). Writes dno, launches FWUpgradeTool, monitors progress; detect/preflight are advisory.",
+                        "「开始升级（厂商工具）」在拓展包就绪后即可使用（不必等检测/预检，无需确认短语）。写入 dno 后独立启动 FWUpgradeTool；关闭本窗口不会结束厂商工具。厂商烧录失败通常不会变砖。检测/预检仅作状态参考。",
+                        "Start Upgrade (Vendor) is available once the package is ready (no detect/preflight, no confirm phrase). Writes dno and launches FWUpgradeTool detached; closing this dialog does not quit the vendor tool. A failed vendor flash usually will not brick the reader. Detect/preflight are advisory.",
                     )
                 )
                 up_tip.setWordWrap(True)
@@ -3281,8 +8028,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     QtCore.QTimer.singleShot(200, self.run_detect)
 
             def closeEvent(self, event):
+                # Keep dno while the vendor tool is still running; closing this
+                # dialog must not rewrite config under a live FWUpgradeTool.
                 try:
-                    self._restore_upgrade_tool_dno()
+                    if not self._vendor_exe_running():
+                        self._restore_upgrade_tool_dno()
                 except Exception:
                     pass
                 return super().closeEvent(event)
@@ -4099,10 +8849,56 @@ class MainWindow(QtWidgets.QMainWindow):
 
                 host._run_in_thread(work, _done)
 
+            def _vendor_exe_running(self) -> bool:
+                name = os.path.basename(self._vendor_exe or "FWUpgradeTool.exe")
+                if not name:
+                    return False
+                vp = self._vendor_proc
+                if vp is not None and vp.state() != QtCore.QProcess.NotRunning:
+                    return True
+                if sys.platform.startswith("win"):
+                    try:
+                        out = subprocess.check_output(
+                            ["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"],
+                            text=True,
+                            errors="ignore",
+                            timeout=4,
+                            **_subprocess_kwargs(),
+                        )
+                        return name.lower() in (out or "").lower()
+                    except Exception:
+                        return False
+                return False
+
+            def _launch_vendor_tool_detached(self) -> bool:
+                """Start FWUpgradeTool independently so closing this dialog does not kill it."""
+                if not os.path.exists(self._vendor_exe):
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        self.tr("提示"),
+                        self.tr("未找到厂商升级工具，请检查 extend/ 目录是否完整。"),
+                    )
+                    return False
+                if self._vendor_exe_running():
+                    QtWidgets.QMessageBox.information(self, self.tr("提示"), self.tr("厂商升级工具正在运行中。"))
+                    return False
+                wd = os.path.dirname(os.path.abspath(self._vendor_exe))
+                exe = os.path.abspath(self._vendor_exe)
+                ok = QtCore.QProcess.startDetached(exe, [], wd)
+                if not ok:
+                    try:
+                        subprocess.Popen([exe], cwd=wd, close_fds=True)
+                    except Exception as e:
+                        QtWidgets.QMessageBox.warning(self, self.tr("启动失败"), str(e))
+                        return False
+                self._append(self.tr(f"[信息] 已启动厂商工具：{exe}"))
+                return True
+
             def start_upgrade_guided(self):
                 """
-                Safe path: guide user to use vendor tool with selected .bin.
-                Requires upgrade assets + firmware selection + confirmation; preflight is optional.
+                Open vendor FWUpgradeTool with the selected .bin.
+                No confirm phrase / brick warning: a failed vendor flash usually will not brick.
+                Process is detached so this dialog never auto-closes the vendor tool.
                 """
                 if not self._upgrade_assets_ready:
                     QtWidgets.QMessageBox.warning(
@@ -4127,57 +8923,17 @@ class MainWindow(QtWidgets.QMainWindow):
                     return
                 fw_id = sel_name[:-4] if sel_name.lower().endswith(".bin") else sel_name
 
-                phrase, ok = QtWidgets.QInputDialog.getText(
-                    self,
-                    self.tr("二次确认"),
-                    self.tr("这是高风险操作，可能导致设备变砖。\n\n请输入确认短语：UPGRADE"),
-                )
-                if (not ok) or (str(phrase).strip().upper() != "UPGRADE"):
-                    self._set_status(self.tr("已取消升级。"))
-                    return
-
                 if tail_id and fw_id != tail_id:
-                    if (
-                        QtWidgets.QMessageBox.question(
-                            self,
-                            self.tr("固件与设备标识不一致"),
-                            self.tr(
-                                f"当前设备 USB 尾号（tail_id）为 {tail_id}，您选择的固件为 {fw_id}。\n"
-                                f"二者不一致时刷写可能失败或损坏设备。\n\n仍要继续吗？"
-                            ),
-                            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                            QtWidgets.QMessageBox.No,
-                        )
-                        != QtWidgets.QMessageBox.Yes
-                    ):
-                        self._set_status(self.tr("已取消升级。"))
-                        return
-
-                if (
-                    QtWidgets.QMessageBox.question(
-                        self,
-                        self.tr("最后确认"),
+                    self._append(
                         self.tr(
-                            f"确认继续？\n\n"
-                            f"选中固件包：{sel_name}\n"
-                            f"将写入 UpgradeTool.dno：FWVersion={fw_id}\n"
-                            f"设备 USB tail_id（仅供参考）：{tail_id or '（未知）'}\n\n"
-                            f"注意：请确保读卡器内无卡，升级过程中不要断电/拔插。"
-                        ),
-                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                        QtWidgets.QMessageBox.No,
+                            f"[信息] USB tail_id={tail_id} 与所选固件 {fw_id} 不一致（仅供参考，不拦截）。"
+                        )
                     )
-                    != QtWidgets.QMessageBox.Yes
-                ):
-                    self._set_status(self.tr("已取消升级。"))
-                    return
 
-                # Copy selected firmware path for convenience.
                 QtWidgets.QApplication.clipboard().setText(bpath)
                 self._set_status(self.tr(f"已复制固件包路径到剪贴板：{sel_name}"))
-                self._append(self.tr(f"[阶段] 已确认升级，选中固件包={sel_name}，USB tail_id={tail_id or '?'}，路径={bpath}"))
+                self._append(self.tr(f"[阶段] 打开厂商工具，选中固件包={sel_name}，USB tail_id={tail_id or '?'}，路径={bpath}"))
 
-                # Ensure vendor tool will flash the same firmware we selected by forcing UpgradeTool.dno FWVersion.
                 try:
                     self._ensure_upgrade_tool_dno_fwversion(fw_id)
                     cur_fw = self._read_upgrade_tool_fwversion()
@@ -4190,86 +8946,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     )
                     return
 
-                # Record the intended firmware id for post-verify.
                 self._fw_id_selected_at_start = fw_id
                 self._fw_id_dno_at_start = self._read_upgrade_tool_fwversion()
-
-                # Start vendor tool and monitor its exit as "process progress".
-                if not os.path.exists(self._vendor_exe):
-                    QtWidgets.QMessageBox.warning(self, self.tr("提示"), self.tr("未找到厂商升级工具，请检查 extend/ 目录是否完整。"))
+                if not self._launch_vendor_tool_detached():
                     return
-                if self._vendor_proc and self._vendor_proc.state() != QtCore.QProcess.NotRunning:
-                    QtWidgets.QMessageBox.information(self, self.tr("提示"), self.tr("厂商升级工具正在运行中。"))
-                    return
-
-                self._set_progress(None, busy=True)
-                self.btn_upgrade.setEnabled(False)
-                self.btn_upgrade_native.setEnabled(False)
-                self.cb_native_flash.setEnabled(False)
-                self.btn_open_vendor.setEnabled(False)
-                self.btn_detect.setEnabled(False)
-                self.btn_preflight.setEnabled(False)
-                self.btn_validate.setEnabled(False)
-                self.btn_finalize.setEnabled(True)
-                self._vendor_progress_pct = 0
-                self._vendor_progress_100_since_ms = 0
-
-                self._append(self.tr("[阶段] 启动厂商升级工具…"))
-                proc = QtCore.QProcess(self)
-                proc.setProgram(self._vendor_exe)
-                proc.setWorkingDirectory(os.path.dirname(self._vendor_exe))
-                proc.setArguments([])
-
-                def _on_started():
-                    self._append(self.tr("[阶段] 厂商升级工具已启动，等待其完成…"))
-                    self._set_status(self.tr("升级进行中（由厂商工具执行）。完成后将自动检测退出并复检。"))
-                    try:
-                        self._vendor_pid = int(proc.processId() or 0)
-                    except Exception:
-                        self._vendor_pid = 0
-                    self._vendor_progress_hwnd = 0
-                    self._vendor_progress_range = (0, 100)
-                    self._vendor_poll_timer.start()
-                    self._vendor_watch_timer.start()
-
-                def _on_error(err):
-                    self._append(self.tr(f"[错误] 启动/运行厂商工具失败：{err}"))
-                    self._set_status(self.tr("升级失败：无法启动厂商工具。"))
-                    self._set_progress(0)
-                    self._vendor_poll_timer.stop()
-                    self._vendor_watch_timer.stop()
-                    self._vendor_pid = 0
-                    self.btn_finalize.setEnabled(False)
-                    self.btn_open_vendor.setEnabled(True)
-                    self.btn_detect.setEnabled(True)
-                    self.btn_preflight.setEnabled(True)
-                    self.btn_validate.setEnabled(True)
-                    self.cb_native_flash.setEnabled(True)
-                    self._refresh_gl3224_upgrade_buttons()
-
-                def _on_finished(code, status):
-                    # Finalize through a single path so UI doesn't get stuck.
-                    ec = _qprocess_exit_code_py(code, proc)
-                    self._append(
-                        self.tr(f"[阶段] 厂商工具已退出：exit_code={ec}, status={_qprocess_exit_status_str(status)}")
-                    )
-                    self._finalize_vendor_and_postcheck(exit_code=ec)
-
-                proc.started.connect(_on_started)
-                proc.errorOccurred.connect(_on_error)
-                proc.finished.connect(_on_finished)
-                proc.start()
-                self._vendor_proc = proc
-
-                QtWidgets.QMessageBox.information(
-                    self,
-                    self.tr("操作指引"),
+                self._set_status(
                     self.tr(
-                        "已启动厂商升级工具，并开始监控其退出作为“升级过程”。\n\n"
-                        "请在厂商工具中完成升级操作。\n"
-                        "完成后按厂商工具提示重新插拔设备。\n\n"
-                        "本窗口会在厂商工具退出后自动执行复检并给出结果。"
-                    ),
+                        "已打开厂商工具。请按厂商界面完成升级；烧录不成功通常不会导致设备变砖。"
+                        "关闭本窗口不会结束厂商工具。"
+                    )
                 )
 
             def start_native_flash(self):
@@ -4291,8 +8976,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self._native_proc is not None and self._native_proc.state() != QtCore.QProcess.NotRunning:
                     QtWidgets.QMessageBox.information(self, self.tr("提示"), self.tr("自研刷写任务仍在运行中。"))
                     return
-                if self._vendor_proc is not None and self._vendor_proc.state() != QtCore.QProcess.NotRunning:
-                    QtWidgets.QMessageBox.information(self, self.tr("提示"), self.tr("请先关闭或结束厂商升级工具流程，再使用自研刷写。"))
+                if self._vendor_exe_running():
+                    QtWidgets.QMessageBox.information(self, self.tr("提示"), self.tr("请先关闭厂商升级工具，再使用自研刷写。"))
                     return
 
                 sel_name = str(self.combo_bin.currentData() or self.combo_bin.currentText() or "").strip()
@@ -4640,11 +9325,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._run_postcheck_async(log_only=False, exit_code=exit_code)
 
             def open_vendor_tool(self):
-                if not os.path.exists(self._vendor_exe):
-                    QtWidgets.QMessageBox.warning(self, self.tr("提示"), self.tr("未找到厂商升级工具，请检查 extend/ 目录是否完整。"))
-                    return
-                wd = os.path.dirname(os.path.abspath(self._vendor_exe))
-                exe = os.path.abspath(self._vendor_exe)
                 fw_id = self._selected_fw_id()
                 if fw_id:
                     try:
@@ -4658,25 +9338,8 @@ class MainWindow(QtWidgets.QMainWindow):
                             self.tr("无法写入 UpgradeTool.dno，厂商工具可能仍按旧 FWVersion 刷写。\n\n") + str(e),
                         )
                         return
-                if (
-                    QtWidgets.QMessageBox.question(
-                        self,
-                        self.tr("提示"),
-                        self.tr("将启动厂商升级工具。请确保读卡器内无卡。\n\n是否继续？"),
-                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                        QtWidgets.QMessageBox.Yes,
-                    )
-                    != QtWidgets.QMessageBox.Yes
-                ):
-                    return
-                ok = QtCore.QProcess.startDetached(exe, [], wd)
-                if not ok:
-                    try:
-                        subprocess.Popen([exe], cwd=wd, close_fds=True)
-                    except Exception as e:
-                        QtWidgets.QMessageBox.warning(self, self.tr("启动失败"), str(e))
-                else:
-                    self._append(self.tr(f"[信息] 已启动厂商工具：{exe}"))
+                if self._launch_vendor_tool_detached():
+                    self._set_status(self.tr("已打开厂商工具。关闭本窗口不会结束厂商工具。"))
 
         dlg = GL3224UpgradeDialog(self)
         dlg.exec()
@@ -5436,6 +10099,40 @@ class MainWindow(QtWidgets.QMainWindow):
     def _t(self, zh: str, en: str) -> str:
         return zh if self._lang == LANG_ZH else en
 
+    # -- bilingual text registry ------------------------------------------
+    def _reg_text(self, target, zh: str, en: str):
+        """Register widget text for automatic re-translation on language switch.
+
+        ``target`` is any object with ``setText`` (QLabel, QPushButton, QCheckBox,
+        QGroupBox, QMenu, QAction…). Returns ``target`` so it can be used inline:
+
+            cap = self._reg_text(QtWidgets.QLabel(zh), zh, en)
+
+        This is the rule for new UI: **a literal that the operator can read must be
+        registered here or re-applied in `_apply_language_to_ui`**, otherwise it stays
+        Chinese-only and the zh/en switch silently breaks.
+        """
+        self._i18n_texts.append((target, zh, en))
+        try:
+            target.setText(self._t(zh, en))
+        except Exception:
+            pass
+        return target
+
+    def _apply_i18n_registry(self) -> None:
+        """Re-apply every registered literal after a language switch."""
+        alive: List[Tuple[Any, str, str]] = []
+        for target, zh, en in self._i18n_texts:
+            try:
+                target.setText(self._t(zh, en))
+                alive.append((target, zh, en))
+            except RuntimeError:
+                # C++ side already destroyed (dialog closed): drop the entry.
+                continue
+            except Exception:
+                alive.append((target, zh, en))
+        self._i18n_texts = alive
+
     def _lang_zh(self) -> bool:
         return self._lang == LANG_ZH
 
@@ -5456,10 +10153,14 @@ class MainWindow(QtWidgets.QMainWindow):
             (getattr(self, "btn_dump_batch", None), "btn_dump_batch"),
             (getattr(self, "btn_backup_write", None), "btn_backup_write"),
             (getattr(self, "btn_batch_write", None), "btn_batch_write"),
+            (getattr(self, "btn_erase", None), "btn_erase"),
+            (getattr(self, "btn_erase_batch", None), "btn_erase_batch"),
             (getattr(self, "btn_part_more", None), "btn_part_more"),
             (getattr(self, "_act_check_all", None), "act_check_all"),
             (getattr(self, "_act_check_invert", None), "act_check_invert"),
             (getattr(self, "_act_check_clear", None), "act_check_clear"),
+            (getattr(self, "_act_backup_all", None), "act_backup_all"),
+            (getattr(self, "_act_backup_none", None), "act_backup_none"),
             (getattr(self, "_act_restore_backup", None), "act_restore_backup"),
             (getattr(self, "btn_image_browse", None), "btn_image_browse"),
             (getattr(self, "btn_image_analyze", None), "btn_image_analyze"),
@@ -5486,6 +10187,7 @@ class MainWindow(QtWidgets.QMainWindow):
             (getattr(self, "act_self_check", None), "act_self_check"),
             (getattr(self, "act_about", None), "act_about"),
             (getattr(self, "btn_nav_toggle", None), "btn_nav_toggle"),
+            (getattr(self, "btn_messages", None), "btn_messages"),
         ]
         # Unlicensed auth button keeps a static tip; licensed/logged-in uses dynamic tip from refresh.
         if not getattr(self, "_auth_access_token", ""):
@@ -5507,12 +10209,24 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _apply_language_to_ui(self):
         self.setWindowTitle(self._t(APP_NAME, f"{APP_NAME} (English)"))
+        # Widget texts built from literals at construction time (form-row captions,
+        # section titles) come from the bilingual registry.
+        self._apply_i18n_registry()
+        # The splitter grip's tooltip is painted by the handle, not a registered
+        # widget text, so it needs the language pushed explicitly.
+        sp = getattr(self, "_right_splitter", None)
+        if sp is not None:
+            for i in range(1, sp.count()):
+                handle = sp.handle(i)
+                if isinstance(handle, _GripSplitterHandle):
+                    handle.set_language(self._lang_zh())
         if hasattr(self, "lb_brand"):
             self.lb_brand.setText("UAVRC")
         self.lb_device.setText(self._t("设备", "Device"))
         self.lb_speed_mode.setText(self._t("速度模式", "Speed"))
         self.btn_scan.setText(self._t("扫描", "Scan"))
         self._sync_disk_picker_button()
+        self._refresh_gpt_probe_hint()
         self._refresh_device_connection_state()
         self.btn_analyze.setText(self._t("分析分区(GPT)", "Analyze GPT"))
         self.cb_mock.setText(self._t("模拟模式(不读物理盘)", "Mock Mode (No physical read)"))
@@ -5532,21 +10246,36 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_dump_batch.setText(self._t("批量导出", "Batch Export"))
         self.btn_backup_write.setText(self._t("备份并写入", "Backup and Write"))
         self.btn_batch_write.setText(self._t("批量写入", "Batch Write"))
+        if hasattr(self, "btn_erase"):
+            self.btn_erase.setText(self._t("删除分区", "Erase Partition"))
+            self.btn_erase_batch.setText(self._t("批量删除", "Batch Erase"))
         self.btn_restore_backup.setText(self._t("从备份恢复", "Restore Backup"))
         if hasattr(self, "btn_part_more"):
             self.btn_part_more.setText(self._t("更多", "More"))
             self._act_check_all.setText(self._t("全选", "Select All"))
             self._act_check_invert.setText(self._t("反选", "Invert"))
             self._act_check_clear.setText(self._t("清空勾选", "Clear Checked"))
+            if hasattr(self, "_act_backup_all"):
+                self._act_backup_all.setText(self._t("全部备份", "Backup All"))
+                self._act_backup_none.setText(self._t("全部不备份", "Backup None"))
             self._act_restore_backup.setText(self._t("从备份恢复", "Restore Backup"))
         self.btn_mem_read.setText(self._t("全盘读取", "Disk Read"))
         self.btn_mem_write.setText(self._t("全盘写入", "Disk Write"))
         self.btn_abort_task.setText(self._t("中止任务", "Abort Task"))
-        self.cb_mem_verify.setText(self._t("写后校验（SHA256）", "Verify after write (SHA256)"))
-        self.cb_mem_dry.setText(self._t("dry-run（只预演，不写盘）", "dry-run (preview only)"))
-        self.btn_mem_browse.setText(self._t("浏览文件", "Browse"))
-        if hasattr(self, "lb_log"):
-            self.lb_log.setText(self._t("日志：", "Log:"))
+        if hasattr(self, "_primary_meter"):
+            self._primary_meter.retranslate()
+        # Footer tabs + queue rows carry generated text (tab titles, row results), so
+        # they are re-rendered on a language switch rather than only at build time.
+        if hasattr(self, "footer_tabs"):
+            self.footer_tabs.setTabText(0, self._t("日志", "Log"))
+            self._refresh_task_queue_ui()
+        if hasattr(self, "btn_log_clear"):
+            apply_tip(self.btn_log_clear, "btn_log_clear", lang_zh=self._lang_zh())
+        for _meter_attr in ("mem_meter", "part_meter", "img_part_meter"):
+            _m = getattr(self, _meter_attr, None)
+            if _m is not None:
+                _m.retranslate()
+        # cb_mem_verify / cb_mem_dry / btn_mem_browse are covered by the i18n registry.
         self._refresh_speed_mode_labels()
         # Menu
         self.menu_settings.setTitle(self._t("设置", "Settings"))
@@ -5563,14 +10292,26 @@ class MainWindow(QtWidgets.QMainWindow):
             self._apply_emmc_u3_menu_status()
         if hasattr(self, "act_mipi_tester"):
             self._apply_mipi_menu_status()
+        if hasattr(self, "act_tool_shop"):
+            self.act_tool_shop.setText(self._t("工具商店…", "Tool Shop…"))
         # Navigation
         self._rebuild_main_nav_items()
         ap = getattr(self, "_apps_panel", None)
         if ap is not None and hasattr(ap, "refresh_language"):
             ap.refresh_language(self._lang == LANG_ZH)
+        # The hex page builds all of its literals in __init__ (and keeps the find
+        # widgets in a dialog), so it owns its own retranslate entry point.
+        hp = getattr(self, "hex_page", None)
+        if hp is not None and hasattr(hp, "retranslate"):
+            hp.retranslate(self._lang == LANG_ZH)
         fgp = getattr(self, "_file_graph_page", None)
         if fgp is not None and hasattr(fgp, "refresh_language"):
             fgp.refresh_language(self._lang == LANG_ZH)
+        # Friends page: three panes + cloud tab each carry build-time literals,
+        # so the page owns a retranslate() that fans out to its sub-panels.
+        fp = getattr(self, "_friends_page", None)
+        if fp is not None and hasattr(fp, "retranslate"):
+            fp.retranslate()
         # Partition table headers
         self.table.setHorizontalHeaderLabels(
             [
@@ -5585,6 +10326,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._t("读出状态", "Read Status"),
                 self._t("文件路径", "File Path"),
                 self._t("写入状态", "Write Status"),
+                self._t("备份", "Backup"),
             ]
         )
         if hasattr(self, "image_table"):
@@ -5687,18 +10429,35 @@ class MainWindow(QtWidgets.QMainWindow):
             self._act_check_all.setVisible(is_batch)
             self._act_check_invert.setVisible(is_batch)
             self._act_check_clear.setVisible(is_batch)
+            if hasattr(self, "_act_backup_all"):
+                self._act_backup_all.setVisible(is_batch)
+                self._act_backup_none.setVisible(is_batch)
             self._act_restore_backup.setVisible(not is_batch)
         self.btn_dump_batch.setVisible(is_batch)
         self.btn_batch_write.setVisible(is_batch)
+        if hasattr(self, "btn_erase_batch"):
+            self.btn_erase_batch.setVisible(is_batch)
 
         self.btn_dump.setVisible(not is_batch)
         self.btn_backup_write.setVisible(not is_batch)
+        if hasattr(self, "btn_erase"):
+            self.btn_erase.setVisible(not is_batch)
 
-        # Batch-specific columns visibility
-        self.table.setColumnHidden(self.COL_CHECK, not is_batch)
+        # Batch-specific columns visibility. The check column stays visible in both
+        # modes: batch shows checkboxes, single mode shows a radio indicator.
+        self.table.setColumnHidden(self.COL_CHECK, False)
+        self.table.setProperty("checkMode", "checkbox" if is_batch else "radio")
+        self.table.viewport().update()
+        # Leaving batch mode must collapse a multi-selection down to one row,
+        # otherwise several rows stay checked while the radio indicator implies one.
+        if not is_batch:
+            self._collapse_to_single_checked_row(self.table)
         self.table.setColumnHidden(self.COL_READ_STATUS, not is_batch)
         self.table.setColumnHidden(self.COL_FILE_PATH, not is_batch)
         self.table.setColumnHidden(self.COL_WRITE_STATUS, not is_batch)
+        if hasattr(self, "COL_BACKUP"):
+            self.table.setColumnHidden(self.COL_BACKUP, not is_batch)
+        self._refresh_partition_selection_count()
         self._apply_image_operation_mode_ui()
 
     def _apply_image_operation_mode_ui(self) -> None:
@@ -5716,10 +10475,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_img_batch_write.setVisible(ib)
         self.btn_img_dump.setVisible(not ib)
         self.btn_img_backup_write.setVisible(not ib)
-        self.image_table.setColumnHidden(self.COL_CHECK, not ib)
+        self.image_table.setColumnHidden(self.COL_CHECK, False)
+        self.image_table.setProperty("checkMode", "checkbox" if ib else "radio")
+        self.image_table.viewport().update()
+        if not ib:
+            self._collapse_to_single_checked_row(self.image_table)
         self.image_table.setColumnHidden(self.COL_READ_STATUS, not ib)
         self.image_table.setColumnHidden(self.COL_FILE_PATH, not ib)
         self.image_table.setColumnHidden(self.COL_WRITE_STATUS, not ib)
+        self._refresh_image_partition_selection_count()
 
     def _status_text(self, key: str) -> str:
         if key == "running":
@@ -5863,6 +10627,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self._run_in_thread(_work, _done)
 
     def _load_ui_preferences(self):
+        # 先读左导航状态：下面的 setChecked(...) 会触发 _save_ui_preferences，
+        # 那里会把 self._nav_collapsed 写回设置。若放在后面，构造期默认值会覆盖
+        # 用户存的选择（表现为「展开后重启又变回收起」）。
+        # 左导航默认收起。老安装里已经存了展开态（每次保存偏好都会写入），
+        # 只改默认值对它们无效，所以用一次性标记做迁移：升级后首次启动强制收起，
+        # 之后完全按用户自己的开关来。
+        if not str(self._settings.value("ui/nav_collapsed_default_v2", "") or "").strip():
+            nav_collapsed_raw = True
+            self._settings.setValue("ui/nav_collapsed", True)
+            self._settings.setValue("ui/nav_collapsed_default_v2", True)
+        else:
+            nav_collapsed_raw = self._settings.value("ui/nav_collapsed", True)
+        self._nav_collapsed = str(nav_collapsed_raw).lower() in ("1", "true", "yes", "on")
         lang = str(self._settings.value("ui/language", LANG_ZH) or LANG_ZH)
         self._lang = lang if lang in (LANG_ZH, LANG_EN) else LANG_ZH
         speed_mode = str(self._settings.value("ui/speed_mode", "balanced"))
@@ -5889,8 +10666,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_mock.setChecked(mock_mode)
         self.cb_mem_verify.setChecked(mem_verify)
         self.cb_mem_dry.setChecked(mem_dry)
-        nav_collapsed_raw = self._settings.value("ui/nav_collapsed", False)
-        self._nav_collapsed = str(nav_collapsed_raw).lower() in ("1", "true", "yes", "on")
+        # Always start with auto-hide enabled: hiding the reader's letters is the
+        # default behavior, not something the user should have to switch on.
+        self._hide_letters_auto = True
+        # NOTE: this runs on a worker thread; never touch widgets here.
+        # main.py applies it to cb_hide_drive_letters on the UI thread afterwards.
         # IO directory preferences. Existing installs did not have a root key;
         # derive it from their configured folders before falling back to WORKSPACE_DIR.
         workspace_root = str(self._settings.value("paths/workspace_root", "") or "").strip()
@@ -5902,16 +10682,19 @@ class MainWindow(QtWidgets.QMainWindow):
         default_mem_dir = os.path.join(workspace_root, "memory_io")
         default_backup_dir = os.path.join(workspace_root, "backups")
         default_mipi_dir = os.path.join(workspace_root, "mipi_io")
+        default_download_dir = os.path.join(workspace_root, "downloads")
         self._set_dir_if_missing("paths/partition_io_dir", default_partition_dir)
         self._set_dir_if_missing("paths/memory_io_dir", default_mem_dir)
         self._set_dir_if_missing("paths/backup_dir", default_backup_dir)
         self._set_dir_if_missing("paths/mipi_io_dir", default_mipi_dir)
+        self._set_dir_if_missing("paths/download_dir", default_download_dir)
         self._backend_base_url = str(self._settings.value("backend/base_url", BACKEND_DEFAULT_BASE) or BACKEND_DEFAULT_BASE).strip()
         self._auth_access_token = str(self._settings.value("auth/access_token", "") or "")
         self._auth_refresh_token = str(self._settings.value("auth/refresh_token", "") or "")
         self._auth_user_id = str(self._settings.value("auth/user_id", "") or "")
         self._auth_user_name = str(self._settings.value("auth/user_name", "") or "")
         self._auth_login_email = str(self._settings.value("auth/login_email", "") or "")
+        self._auth_avatar_url = str(self._settings.value("auth/avatar_url", "") or "")
         self._license_status = str(self._settings.value("auth/license_status", "unlicensed") or "unlicensed")
         self._license_expire_at = str(self._settings.value("auth/license_expire_at", "") or "")
         self._legal_version = str(self._settings.value("legal/server_version", LEGAL_VERSION_FALLBACK) or LEGAL_VERSION_FALLBACK).strip()
@@ -5933,6 +10716,93 @@ class MainWindow(QtWidgets.QMainWindow):
             if lo_raw is None or str(lo_raw).strip() == "":
                 self._settings.setValue("auth/last_online_ok_at", float(time.time()))
 
+    def _load_ui_preferences_async(self) -> None:
+        """后台线程跑 IO 目录 / 磁盘布局校验，避免首屏 ~200ms 阻塞。"""
+        # 通道信息在 UI 线程先取好快照：后台线程不碰 QSettings，也不读可能变化的状态。
+        _startup_current_base = self._api_base()
+        try:
+            _startup_alternatives = self._known_good_channels()
+        except Exception:
+            _startup_alternatives = []
+
+        def _work():
+            try:
+                workspace_root = str(self._settings.value("paths/workspace_root", "") or "").strip()
+                if not workspace_root:
+                    workspace_root = self._legacy_workspace_root()
+                    self._settings.setValue("paths/workspace_root", workspace_root)
+                workspace_root = platform_paths.ensure_workspace_layout(workspace_root)
+                default_partition_dir = os.path.join(workspace_root, "partition_io")
+                default_mem_dir = os.path.join(workspace_root, "memory_io")
+                default_backup_dir = os.path.join(workspace_root, "backups")
+                default_mipi_dir = os.path.join(workspace_root, "mipi_io")
+                default_download_dir = os.path.join(workspace_root, "downloads")
+                for d in (default_partition_dir, default_mem_dir, default_backup_dir, default_mipi_dir, default_download_dir):
+                    os.makedirs(d, exist_ok=True)
+                self._set_dir_if_missing("paths/partition_io_dir", default_partition_dir)
+                self._set_dir_if_missing("paths/memory_io_dir", default_mem_dir)
+                self._set_dir_if_missing("paths/backup_dir", default_backup_dir)
+                self._set_dir_if_missing("paths/mipi_io_dir", default_mipi_dir)
+                self._set_dir_if_missing("paths/download_dir", default_download_dir)
+            except Exception as e:
+                print(f"[startup] _load_ui_preferences_async failed: {type(e).__name__}: {e}", flush=True)
+            # 通道兜底：只有存在别的历史可用地址时才探测，避免每次启动都多打一次请求。
+            fallback = ""
+            try:
+                current = _startup_current_base
+                alternatives = [
+                    str(r.get("url") or "")
+                    for r in _startup_alternatives
+                    if str(r.get("url") or "") and str(r.get("url") or "") != current
+                ]
+                if alternatives:
+                    picked = self._probe_backend_candidates(current, timeout=2)
+                    if picked and self._normalize_base_url(picked) != current:
+                        fallback = self._normalize_base_url(picked)
+            except Exception as e:
+                print(f"[startup] backend probe failed: {type(e).__name__}: {e}", flush=True)
+            return {"fallback_backend": fallback}
+
+        def _done(_res, _err, _th):
+            try:
+                # Runs on the UI thread: safe place to sync widgets with loaded settings.
+                if hasattr(self, "cb_hide_drive_letters"):
+                    self.cb_hide_drive_letters.blockSignals(True)
+                    self.cb_hide_drive_letters.setChecked(bool(self._hide_letters_auto))
+                    self.cb_hide_drive_letters.blockSignals(False)
+                fallback = str((_res or {}).get("fallback_backend") or "") if isinstance(_res, dict) else ""
+                if fallback:
+                    self._backend_base_url = fallback
+                    self._settings.setValue("backend/base_url", fallback)
+                    self._remember_backend_channel(fallback)
+                    sse = getattr(self, "_sse_client", None)
+                    if sse is not None:
+                        try:
+                            sse.update_base_url(self._api_base())
+                        except Exception:
+                            pass
+                    self._refresh_client_config_from_backend()
+                    self.append_log(
+                        self._t(
+                            f"[后端] 当前地址不可达，已切换到最近可用通道：{fallback}",
+                            f"[Backend] Current address unreachable, switched to last known good: {fallback}",
+                        )
+                    )
+                if hasattr(self, "lb_startup_hint"):
+                    self.lb_startup_hint.setText(self._t("就绪", "Ready"))
+                    QtCore.QTimer.singleShot(
+                        1200,
+                        lambda: self.lb_startup_hint.setVisible(False) if hasattr(self, "lb_startup_hint") else None,
+                    )
+            except Exception:
+                pass
+
+        try:
+            self._run_in_thread(_work, _done)
+        except Exception:
+            _work()
+            _done(None, None, None)
+
     @QtCore.Slot()
     def _save_ui_preferences(self, *_args):
         self._settings.setValue("ui/language", self._lang)
@@ -5945,6 +10815,129 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings.setValue("ui/image_batch_ops_mode", bool(self._image_batch_ops_mode))
         self._settings.setValue("ui/nav_collapsed", bool(self._nav_collapsed))
         self._settings.setValue("backend/base_url", self._backend_base_url.strip() or BACKEND_DEFAULT_BASE)
+        # NOTE: the splitter height is persisted by the drag itself, not here. This
+        # slot also fires while the constructor applies saved prefs, i.e. before the
+        # splitter has been laid out, and would store Qt's pre-layout 170 instead of
+        # the operator's height.
+
+    def _persist_footer_split(self) -> None:
+        """Remember the log/task footer height so a drag survives a restart."""
+        sp = getattr(self, "_right_splitter", None)
+        if sp is None or sp.count() < 2 or getattr(self, "_applying_footer_split", False):
+            return
+        sizes = sp.sizes()
+        if len(sizes) != 2 or min(sizes) <= 0:
+            return
+        # The hex page keeps its own footer height: it collapses the log so the byte
+        # grid gets the rows, and that choice must not leak to the other pages (nor
+        # the other pages' height into hex).
+        for_hex = self._footer_setting_key() == "ui/footer_height_hex"
+        key = "ui/footer_height_hex" if for_hex else "ui/footer_height"
+        self._settings.setValue(key, int(sizes[1]))
+        self._remember_footer_height(int(sizes[1]))
+
+    def _footer_setting_key(self) -> str:
+        hp = getattr(self, "hex_page", None)
+        stack = getattr(self, "stack", None)
+        on_hex = hp is not None and stack is not None and stack.currentWidget() is hp
+        return "ui/footer_height_hex" if on_hex else "ui/footer_height"
+
+    def _stored_footer_height(self, *, for_hex: bool) -> Optional[int]:
+        key = "ui/footer_height_hex" if for_hex else "ui/footer_height"
+        raw = self._settings.value(key, None)
+        if raw is not None:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                pass
+        return getattr(self, "_footer_height_memory", {}).get(key)
+
+    def _remember_footer_height(self, footer: int) -> None:
+        """Record a height computed by the layout (not a drag) for the current page."""
+        memory = getattr(self, "_footer_height_memory", None)
+        if memory is None:
+            memory = {}
+            self._footer_height_memory = memory
+        if footer > 0:
+            memory[self._footer_setting_key()] = int(footer)
+
+    def _set_footer_height(self, footer: int) -> bool:
+        """Apply one footer height without persisting it as a user drag."""
+        sp = getattr(self, "_right_splitter", None)
+        if sp is None or sp.count() < 2:
+            return False
+        total = sp.height()
+        if total <= 0:
+            return False
+        floor = self._footer_floor()
+        footer = max(floor, min(int(footer), total - 200))
+        if footer <= 0 or footer >= total:
+            return False
+        self._applying_footer_split = True
+        try:
+            sp.setSizes([total - footer, footer])
+        finally:
+            self._applying_footer_split = False
+        self._remember_footer_height(footer)
+        return True
+
+    def _restore_footer_split(self) -> bool:
+        """Apply the saved splitter split; False when nothing usable was stored.
+
+        Stored as a **pixel** footer height (not a ratio): the operator drags to a
+        height they like and expects the same amount of log, whether the window is
+        restored at 720p or maximised on a bigger screen.
+        """
+        hp = getattr(self, "hex_page", None)
+        on_hex = hp is not None and self.stack.currentWidget() is hp
+        stored = self._stored_footer_height(for_hex=on_hex)
+        if stored is not None:
+            return self._set_footer_height(stored)
+        if on_hex:
+            # First visit: pull the log down to its minimum so the grid gets the
+            # space; the height the operator drags here is remembered separately.
+            return self._set_footer_height(self._footer_floor())
+        return False
+
+    def _apply_footer_for_page(self, page) -> None:
+        """Give the hex page its own (collapsed) footer height, others the drag height."""
+        sp = getattr(self, "_right_splitter", None)
+        if sp is None or sp.count() < 2 or sp.height() <= 0:
+            return
+        hp = getattr(self, "hex_page", None)
+        on_hex = page is not None and page is hp
+        if on_hex:
+            # Hex wants the grid's rows: collapse the log on the first visit, then
+            # honour whatever the operator dragged it to on this page.
+            stored = self._stored_footer_height(for_hex=True)
+            want = stored if stored is not None else self._footer_floor()
+        else:
+            # Other pages fall back to the comfortable default, never to the hex page's
+            # collapsed height (that would starve the log on every other page).
+            stored = self._stored_footer_height(for_hex=False)
+            want = stored if stored is not None else self._default_footer_height()
+        self._set_footer_height(want)
+
+    def _default_footer_height(self) -> int:
+        """The comfortable footer height for a normal page at the current window size."""
+        sp = getattr(self, "_right_splitter", None)
+        total = sp.height() if sp is not None else 0
+        floor = self._footer_floor()
+        if total <= 0:
+            return floor
+        avail = max(0, total - self.stack.minimumHeight() - sp.handleWidth())
+        want = max(FOOTER_COMFORT, min(int(total * 0.32), avail))
+        return max(floor, min(want, total - 200))
+
+    def _footer_floor(self) -> int:
+        """Smallest footer height Qt will honour (widget minimum vs chrome minimum)."""
+        footer = getattr(self, "_task_footer", None)
+        if footer is None:
+            return 0
+        return max(
+            int(footer.minimumHeight()),
+            int(footer.minimumSizeHint().height()),
+        )
 
     def _set_dir_if_missing(self, key: str, default_path: str):
         p = str(self._settings.value(key, "") or "").strip()
@@ -6079,6 +11072,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._settings.setValue("auth/access_token", self._auth_access_token)
             if getattr(self, "_auth_refresh_token", ""):
                 self._settings.setValue("auth/refresh_token", self._auth_refresh_token)
+            # 续期成功：允许下一轮过期时再次提示
+            self._session_expired_handled = False
             return True
         except ApiHttpError as e:
             if e.code in {"LIC_003", "LIC_004"}:
@@ -6143,12 +11138,18 @@ class MainWindow(QtWidgets.QMainWindow):
         bearer_token: Optional[str] = None,
         timeout: int = 20,
     ) -> Dict[str, Any]:
-        """Like _api_request but auto-refresh once on AUTH_006（云同步 / 商店卡密购买等需登录接口）。"""
+        """Like _api_request but auto-refresh once on AUTH_006（云同步 / 商店卡密购买等需登录接口）。
+
+        刷新**也失败**时不再只是抛给每个调用方各自失败：清掉本地死令牌并提示重新登录，
+        否则启动时并行的 quota / vault / gift 请求会各自带着同一个过期令牌去撞 401。
+        """
         try:
             return self._api_request(method, path, payload, bearer_token, timeout=timeout)
         except RuntimeError as e:
             msg = str(e)
-            if "AUTH_006" in msg and self._try_refresh_access_token():
+            if "AUTH_006" not in msg:
+                raise
+            if self._try_refresh_access_token():
                 return self._api_request(
                     method,
                     path,
@@ -6156,7 +11157,26 @@ class MainWindow(QtWidgets.QMainWindow):
                     getattr(self, "_auth_access_token", "") or "",
                     timeout=timeout,
                 )
+            self._on_session_expired()
             raise
+
+    def _on_session_expired(self) -> None:
+        """刷新令牌也无效：清登录并提示一次（并发请求只提示一次）。
+
+        可能在后台线程被调用，所以只置标记并发信号；真正改状态、弹框在 UI 线程的
+        ``_on_session_expired_ui`` 里做（Qt 控件不能跨线程碰）。
+        """
+        if getattr(self, "_session_expired_handled", False):
+            return
+        self._session_expired_handled = True
+        self._session_expired.emit()
+
+    @QtCore.Slot()
+    def _on_session_expired_ui(self) -> None:
+        self._clear_auth_state()
+        tip = self._t("登录已过期，请重新登录。", "Your session has expired. Please sign in again.")
+        self.append_log(tip)
+        QtWidgets.QMessageBox.warning(self, self._t("需要重新登录", "Sign in again"), tip)
 
     def _cloud_client(self) -> CloudSyncClient:
         return CloudSyncClient(self._cloud_api_request, lambda: getattr(self, "_auth_access_token", "") or "")
@@ -7154,6 +12174,248 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             return False
 
+    # ------------------------------------------------------------------
+    # 文件图谱：分享（给好友 / 生成公开链接）
+    # ------------------------------------------------------------------
+
+    def _graph_peer_options(self) -> List[Dict[str, Any]]:
+        """可选好友列表：优先走后端 /friends，失败时返回空表。"""
+        ctx = self._host_ctx_for_messages()
+        base = str(ctx.get("backend_base_url") or "").rstrip("/")
+        token = str(ctx.get("access_token") or "")
+        if not base or not token:
+            return []
+        try:
+            req = urllib.request.Request(
+                f"{base}/friends",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                body = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
+        except Exception:
+            return []
+        rows = ((body.get("data") or {}).get("friends") or []) if isinstance(body, dict) else []
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("status") or "").lower() not in {"accepted", "ok", "active", ""}:
+                continue
+            out.append(
+                {
+                    "peer_id": str(r.get("peer_id") or ""),
+                    "peer_email": str(r.get("peer_email") or ""),
+                    "remark": str(r.get("remark") or ""),
+                }
+            )
+        return out
+
+    def _graph_resolve_vault_ref(self, kind: str, node_id: str) -> tuple:
+        """把图谱节点解析成 ``(ref_id, title, extra)``；未上云则自动上传。
+
+        ``kind``: ``file`` | ``entity``。entity 用其下文件数与总大小作为 extra。
+        """
+        store = getattr(self, "_file_graph_store", None)
+        if store is None:
+            raise RuntimeError(self._t("文件图谱未初始化", "File graph not ready"))
+
+        if kind == "entity":
+            ent = None
+            try:
+                for e in store.list_entities("") or []:
+                    if str(e.get("id") or "") == node_id:
+                        ent = e
+                        break
+            except Exception:
+                ent = None
+            title = str((ent or {}).get("name") or node_id)
+            files: List[dict] = []
+            try:
+                graph = store.get_graph(node_id, include_orphans=False) or {}
+                files = list(graph.get("files") or [])
+            except Exception:
+                files = []
+            total = sum(int((f or {}).get("size") or 0) for f in files)
+            # 项目档案用 entity_id 作为分享锚点，ref_id 留空
+            return "", title, {"entity_id": node_id, "file_count": len(files), "total_bytes": total}
+
+        # file
+        target = None
+        try:
+            graph = store.get_graph(None, include_orphans=True) or {}
+            for f in graph.get("files") or []:
+                if str(f.get("id") or "") == node_id:
+                    target = f
+                    break
+        except Exception:
+            target = None
+        if target is None:
+            raise RuntimeError(self._t("文件节点不存在", "File node not found"))
+        title = str(target.get("display_name") or target.get("path") or node_id)
+
+        # 已经上云？用现有 ref
+        try:
+            vault = self._cloud_vault_status("")
+            for it in vault.get("items") or []:
+                if str(it.get("fingerprint") or "") and str(it.get("fingerprint")) == str(target.get("fingerprint") or ""):
+                    ref_id = str(it.get("ref_id") or "")
+                    if ref_id:
+                        return ref_id, title, {}
+        except Exception:
+            pass
+
+        # 未上云：先上传
+        self._cloud_upload_files_flow(entity_id="", file_ids=[node_id], include_large=True)
+        try:
+            vault = self._cloud_vault_status("")
+            fp = str(target.get("fingerprint") or "")
+            for it in vault.get("items") or []:
+                if fp and str(it.get("fingerprint") or "") == fp:
+                    ref_id = str(it.get("ref_id") or "")
+                    if ref_id:
+                        return ref_id, title, {}
+            path = str(target.get("path") or "")
+            for it in vault.get("items") or []:
+                if path and str(it.get("logical_path") or "") == path:
+                    ref_id = str(it.get("ref_id") or "")
+                    if ref_id:
+                        return ref_id, title, {}
+        except Exception:
+            pass
+        raise RuntimeError(self._t("上传后未找到云端引用", "Uploaded but no cloud reference found"))
+
+    def _graph_post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._host_ctx_for_messages()
+        base = str(ctx.get("backend_base_url") or "").rstrip("/")
+        token = str(ctx.get("access_token") or "")
+        if not base or not token:
+            raise RuntimeError(self._t("请先登录", "Please sign in first"))
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=data,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8", "ignore") or "{}")
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "ignore")
+            except Exception:
+                pass
+            raise RuntimeError(f"{e.code}: {detail[:200]}") from e
+
+    def _file_graph_share_action(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """图谱侧分享入口：friends / send / create_link / list_links / revoke_link。"""
+        act = (action or "").strip()
+        if act == "friends":
+            if not self._cloud_require_login():
+                return {"cancelled": True, "friends": []}
+            return {"friends": self._graph_peer_options()}
+
+        if act == "send":
+            if not self._cloud_require_login():
+                return {"cancelled": True}
+            kind = str(payload.get("kind") or "file").strip().lower()
+            node_id = str(payload.get("id") or "")
+            peer_id = str(payload.get("peer_id") or "")
+            message = str(payload.get("message") or "")
+            if not node_id or not peer_id:
+                return {"error": self._t("缺少节点或好友", "Missing node or friend")}
+            try:
+                ref_id, title, extra = self._graph_resolve_vault_ref(kind, node_id)
+            except Exception as e:
+                return {"error": str(e)}
+            body = f"{message}\n{title}".strip() if message else title
+            msg_kind = "share_archive" if kind == "entity" else "file"
+            file_ref = f"vault:{extra.get('entity_id')}" if kind == "entity" else f"vault:{ref_id}"
+            try:
+                res = self._graph_post_json(
+                    f"/messages/peer/{peer_id}",
+                    {
+                        "kind": msg_kind,
+                        "body": body,
+                        "file_ref": file_ref,
+                        "extra": {k: v for k, v in extra.items() if k != "entity_id"},
+                    },
+                )
+            except Exception as e:
+                return {"error": str(e)}
+            if isinstance(res, dict) and res.get("error"):
+                return {"error": str((res.get("error") or {}).get("message") or res.get("error"))}
+            return {"ok": True, "title": title}
+
+        if act == "create_link":
+            if not self._cloud_require_login():
+                return {"cancelled": True}
+            kind = str(payload.get("kind") or "file").strip().lower()
+            node_id = str(payload.get("id") or "")
+            if not node_id:
+                return {"error": self._t("缺少节点", "Missing node")}
+            try:
+                ref_id, title, extra = self._graph_resolve_vault_ref(kind, node_id)
+            except Exception as e:
+                return {"error": str(e)}
+            req = {
+                "kind": "archive" if kind == "entity" else "file",
+                "ref_id": "" if kind == "entity" else ref_id,
+                "entity_id": str(extra.get("entity_id") or ""),
+                "title": str(payload.get("title") or title),
+                "expire_hours": int(payload.get("expire_hours") or 0),
+                "password": str(payload.get("password") or ""),
+                "max_downloads": int(payload.get("max_downloads") or 0),
+            }
+            try:
+                res = self._graph_post_json("/share/links", req)
+            except Exception as e:
+                return {"error": str(e)}
+            share = ((res.get("data") or {}).get("share") or {}) if isinstance(res, dict) else {}
+            if not share:
+                return {"error": str(res)[:200]}
+            return {"share": share}
+
+        if act == "list_links":
+            ctx = self._host_ctx_for_messages()
+            base = str(ctx.get("backend_base_url") or "").rstrip("/")
+            token = str(ctx.get("access_token") or "")
+            if not base or not token:
+                return {"links": []}
+            try:
+                req = urllib.request.Request(
+                    f"{base}/share/links",
+                    headers={"Authorization": f"Bearer {token}"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    body = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
+                return {"links": ((body.get("data") or {}).get("links") or [])}
+            except Exception:
+                return {"links": []}
+
+        if act == "revoke_link":
+            ctx = self._host_ctx_for_messages()
+            base = str(ctx.get("backend_base_url") or "").rstrip("/")
+            token = str(ctx.get("access_token") or "")
+            token_val = str(payload.get("token") or "")
+            if not base or not token or not token_val:
+                return {"error": self._t("参数不足", "Missing parameters")}
+            try:
+                req = urllib.request.Request(
+                    f"{base}/share/links/{token_val}",
+                    headers={"Authorization": f"Bearer {token}"},
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return {"ok": True}
+            except Exception as e:
+                return {"error": str(e)}
+
+        return {"error": f"unknown action: {act}"}
+
     def _file_graph_cloud_action(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         act = (action or "").strip()
         try:
@@ -7241,6 +12503,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _backup_dir(self) -> str:
         return self._get_dir("paths/backup_dir", os.path.join(WORKSPACE_DIR, "backups"))
 
+    def _download_dir(self) -> str:
+        """好友页等处的默认下载目录（可在「设置 → 路径设置」改）。"""
+        return self._get_dir("paths/download_dir", os.path.join(WORKSPACE_DIR, "downloads"))
+
     def _workspace_root(self) -> str:
         """Host-bridge workspace root: derived from Settings paths (live, not frozen at startup)."""
         configured_root = str(self._settings.value("paths/workspace_root", "") or "").strip()
@@ -7265,11 +12531,8 @@ class MainWindow(QtWidgets.QMainWindow):
             root = os.path.dirname(part)
         if not root:
             root = os.path.abspath(WORKSPACE_DIR)
-        try:
-            return platform_paths.ensure_workspace_layout(root)
-        except OSError:
-            os.makedirs(root, exist_ok=True)
-            return root
+        os.makedirs(root, exist_ok=True)
+        return root
 
     def _default_settings_values(self) -> Dict[str, Any]:
         return {
@@ -7278,6 +12541,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "memory_dir": os.path.join(WORKSPACE_DIR, "memory_io"),
             "backup_dir": os.path.join(WORKSPACE_DIR, "backups"),
             "mipi_dir": _mipi_default_io_dir(),
+            "download_dir": os.path.join(WORKSPACE_DIR, "downloads"),
             "speed_mode": "balanced",
             "eta_smooth": True,
             "mock_mode": False,
@@ -7329,11 +12593,24 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_open_settings(self):
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle(self._t("设置中心", "Settings Center"))
-        dlg.resize(720, 520)
+        # 高度跟随屏幕而非常量：Preferences 一行一行长下去，窗口若比屏幕还高，
+        # 底部的「确定 / 取消」就被挤出可视区域，用户根本没法保存。
+        _avail = dlg.screen().availableGeometry() if dlg.screen() else QtCore.QRect(0, 0, 1280, 800)
+        dlg.resize(720, max(420, min(560, _avail.height() - 120)))
+        dlg.setMinimumSize(560, 320)
         outer = QtWidgets.QVBoxLayout(dlg)
         outer.setContentsMargins(16, 16, 16, 16)
         outer.setSpacing(12)
         tabs = QtWidgets.QTabWidget()
+
+        def _scrollable(page: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+            """把页签内容装进滚动区：内容再长也只滚动，不会把窗口撑高。"""
+            area = QtWidgets.QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            area.setWidget(page)
+            return area
 
         def _settings_row(title: str, desc: str, widget: QtWidgets.QWidget) -> QtWidgets.QWidget:
             row = QtWidgets.QWidget()
@@ -7369,6 +12646,7 @@ class MainWindow(QtWidgets.QMainWindow):
         le_mem = QtWidgets.QLineEdit(self._memory_io_dir())
         le_backup = QtWidgets.QLineEdit(self._backup_dir())
         le_mipi = QtWidgets.QLineEdit(self._mipi_io_dir())
+        le_download = QtWidgets.QLineEdit(self._download_dir())
 
         def _browse(le: QtWidgets.QLineEdit, title: str):
             p = QtWidgets.QFileDialog.getExistingDirectory(self, title, le.text().strip() or WORKSPACE_DIR)
@@ -7388,10 +12666,11 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_backup.setObjectName("ghostBtn")
         btn_mipi = QtWidgets.QPushButton(choose_dir_txt)
         btn_mipi.setObjectName("ghostBtn")
+        btn_download = QtWidgets.QPushButton(choose_dir_txt)
+        btn_download.setObjectName("ghostBtn")
         apply_tip(btn_part, "settings_btn_part_dir", lang_zh=self._lang_zh())
         apply_tip(btn_mem, "settings_btn_mem_dir", lang_zh=self._lang_zh())
         apply_tip(btn_backup, "settings_btn_backup_dir", lang_zh=self._lang_zh())
-
         def _set_workspace_root_text(new_root: str) -> None:
             old_root = os.path.abspath(le_workspace.text().strip() or WORKSPACE_DIR)
             new_root = os.path.abspath(new_root)
@@ -7400,6 +12679,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 (le_mem, "memory_io"),
                 (le_backup, "backups"),
                 (le_mipi, "mipi_io"),
+                (le_download, "downloads"),
             ):
                 current = os.path.normcase(os.path.abspath(edit.text().strip()))
                 standard = os.path.normcase(os.path.join(old_root, name))
@@ -7422,6 +12702,7 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_mem.clicked.connect(lambda: _browse(le_mem, self._t("选择全盘读写目录", "Select full disk I/O folder")))
         btn_backup.clicked.connect(lambda: _browse(le_backup, self._t("选择备份目录", "Select backup folder")))
         btn_mipi.clicked.connect(lambda: _browse(le_mipi, self._t("选择 MiPi 工作区目录", "Select MiPi workspace folder")))
+        btn_download.clicked.connect(lambda: _browse(le_download, self._t("选择下载目录", "Select download folder")))
 
         def _path_control(le: QtWidgets.QLineEdit, *buttons: QtWidgets.QPushButton) -> QtWidgets.QWidget:
             w = QtWidgets.QWidget()
@@ -7462,6 +12743,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._t("MiPiTester Plus 官方工具读写/备份默认工作区（mipi_io）", "Default workspace for MiPiTester Plus read/write/backup (mipi_io)"),
             _path_control(le_mipi, btn_mipi),
         ))
+        form_paths.addWidget(_settings_row(
+            self._t("下载目录", "Download Folder"),
+            self._t(
+                "好友页下载云端文件时的默认落盘位置",
+                "Default location for files downloaded from the friends page",
+            ),
+            _path_control(le_download, btn_download),
+        ))
         paths_outer.addWidget(paths_card)
         paths_outer.addStretch(1)
 
@@ -7494,19 +12783,18 @@ class MainWindow(QtWidgets.QMainWindow):
         cur_idx = combo_speed.findData(self._selected_speed_mode())
         combo_speed.setCurrentIndex(cur_idx if cur_idx >= 0 else 2)
         combo_update_ch = QtWidgets.QComboBox()
+        combo_update_ch.addItem(self._t("正式通道（stable）", "Stable channel"), "stable")
+        combo_update_ch.addItem(self._t("测试通道（beta）", "Beta channel"), "beta")
         allowed_ch = platform_paths.allowed_update_channels()
         if platform_paths.UPDATE_CHANNEL_LEGACY in allowed_ch:
             combo_update_ch.addItem(
                 self._t("兼容通道（stable-legacy）", "Compatibility (stable-legacy)"),
                 platform_paths.UPDATE_CHANNEL_LEGACY,
             )
-        if "stable" in allowed_ch:
-            combo_update_ch.addItem(self._t("正式通道（stable）", "Stable channel"), "stable")
-        if "beta" in allowed_ch:
-            combo_update_ch.addItem(self._t("测试通道（beta）", "Beta channel"), "beta")
-        cur_ch = platform_paths.effective_update_channel(
-            str(self._settings.value("update/channel", "stable") or "stable")
-        )
+        cur_ch = str(self._settings.value("update/channel", "stable") or "stable").strip().lower()
+        cur_ch = platform_paths.effective_update_channel(cur_ch)
+        if cur_ch not in allowed_ch:
+            cur_ch = "stable"
         idx_ch = combo_update_ch.findData(cur_ch)
         combo_update_ch.setCurrentIndex(idx_ch if idx_ch >= 0 else 0)
         if platform_paths.update_channel_locked():
@@ -7525,6 +12813,113 @@ class MainWindow(QtWidgets.QMainWindow):
         form_prefs.addWidget(_settings_row(self._t("默认速度模式", "Default speed mode"), self._t("分区读写默认速度策略", "Default transfer speed profile"), combo_speed))
         form_prefs.addWidget(_settings_row(self._t("界面语言", "Language"), self._t("切换中文 / English", "Switch Chinese / English"), combo_lang))
         form_prefs.addWidget(_settings_row(self._t("软件更新通道", "Update channel"), update_ch_hint, combo_update_ch))
+
+        # ---- 后端地址 + 最近可用通道（记忆每次通讯成功的地址） ----
+        le_backend = QtWidgets.QLineEdit(self._api_base())
+        le_backend.setObjectName("formInput")
+        le_backend.setPlaceholderText(BACKEND_DEFAULT_BASE)
+        le_backend.setMinimumWidth(260)
+        btn_backend_probe = QtWidgets.QPushButton(self._t("测试连接", "Test"))
+        btn_backend_probe.setObjectName("ghostBtn")
+        btn_backend_default = QtWidgets.QPushButton(self._t("恢复默认", "Use Default"))
+        btn_backend_default.setObjectName("ghostBtn")
+        backend_row = QtWidgets.QWidget()
+        backend_lay = QtWidgets.QHBoxLayout(backend_row)
+        backend_lay.setContentsMargins(0, 0, 0, 0)
+        backend_lay.setSpacing(6)
+        backend_lay.addWidget(le_backend, 1)
+        backend_lay.addWidget(btn_backend_probe)
+        backend_lay.addWidget(btn_backend_default)
+        form_prefs.addWidget(
+            _settings_row(
+                self._t("后端地址", "Backend URL"),
+                self._t(
+                    "通讯通道地址（含 /api）。可先「测试连接」再保存。",
+                    "Communication channel base URL (including /api). Test before saving.",
+                ),
+                backend_row,
+            )
+        )
+        combo_backend_recent = QtWidgets.QComboBox()
+        combo_backend_recent.setMinimumWidth(260)
+        lb_backend_probe = QtWidgets.QLabel("")
+        lb_backend_probe.setObjectName("cardSubtitle")
+        lb_backend_probe.setWordWrap(True)
+        backend_recent_row = QtWidgets.QWidget()
+        backend_recent_lay = QtWidgets.QVBoxLayout(backend_recent_row)
+        backend_recent_lay.setContentsMargins(0, 0, 0, 0)
+        backend_recent_lay.setSpacing(4)
+        backend_recent_lay.addWidget(combo_backend_recent)
+        backend_recent_lay.addWidget(lb_backend_probe)
+        form_prefs.addWidget(
+            _settings_row(
+                self._t("最近可用通道", "Recent working channels"),
+                self._t(
+                    "每次通讯成功都会记住；选中即填入上面的地址框。",
+                    "Remembered after each successful call; picking one fills the URL above.",
+                ),
+                backend_recent_row,
+            )
+        )
+
+        def _reload_backend_recent() -> None:
+            combo_backend_recent.blockSignals(True)
+            combo_backend_recent.clear()
+            rows = self._known_good_channels()
+            if not rows:
+                combo_backend_recent.addItem(self._t("暂无记录", "No records yet"), "")
+            for r in rows:
+                latency = int(r.get("latency_ms") or 0)
+                label = f"{r.get('url')}"
+                if latency:
+                    label += f" · {latency}ms"
+                label += f" · {self._relative_time_text(float(r.get('last_ok_at') or 0))}"
+                combo_backend_recent.addItem(label, str(r.get("url") or ""))
+            combo_backend_recent.blockSignals(False)
+
+        def _on_backend_recent(idx: int) -> None:
+            url = str(combo_backend_recent.itemData(idx) or "")
+            if url:
+                le_backend.setText(url)
+
+        def _set_probe_hint(text: str, ok: Optional[bool] = None) -> None:
+            color = "#6B7280" if ok is None else ("#16A34A" if ok else "#DC2626")
+            lb_backend_probe.setText(f"<span style='color:{color}'>{text}</span>")
+
+        def _on_backend_probe() -> None:
+            url = le_backend.text().strip() or BACKEND_DEFAULT_BASE
+            btn_backend_probe.setEnabled(False)
+            _set_probe_hint(self._t("正在连接…", "Connecting…"))
+
+            def _work():
+                return self._probe_backend(url, timeout=5)
+
+            def _done(res, err, _th):
+                btn_backend_probe.setEnabled(True)
+                if err is not None or not isinstance(res, tuple):
+                    _set_probe_hint(self._t(f"连接失败：{err}", f"Failed: {err}"), False)
+                    return
+                ok, latency, reason = res
+                if ok:
+                    _set_probe_hint(
+                        self._t(f"连接正常 · {latency}ms", f"Connected · {latency}ms"), True
+                    )
+                    self._remember_backend_channel(url, latency)
+                    _reload_backend_recent()
+                else:
+                    _set_probe_hint(self._t(f"连接失败：{reason}", f"Failed: {reason}"), False)
+
+            self._run_in_thread(_work, _done)
+
+        btn_backend_probe.clicked.connect(_on_backend_probe)
+        btn_backend_default.clicked.connect(lambda: le_backend.setText(BACKEND_DEFAULT_BASE))
+        combo_backend_recent.currentIndexChanged.connect(_on_backend_recent)
+        apply_tip(le_backend, "settings_backend_base_url", lang_zh=self._lang_zh())
+        apply_tip(btn_backend_probe, "settings_backend_probe", lang_zh=self._lang_zh())
+        apply_tip(combo_backend_recent, "settings_backend_recent", lang_zh=self._lang_zh())
+        _reload_backend_recent()
+        _set_probe_hint(self._t(f"当前：{self._api_base()}", f"Current: {self._api_base()}"))
+
         form_prefs.addWidget(_settings_row(self._t("传输 ETA 平滑", "ETA smoothing"), self._t("平滑显示预计剩余时间", "Smooth remaining-time estimate"), cb_eta))
         form_prefs.addWidget(_settings_row(self._t("模拟模式", "Mock mode"), self._t("不读物理盘，用于 UI 回归", "Skip physical disk for UI testing"), cb_mock))
         cb_show_internal = QtWidgets.QCheckBox()
@@ -7544,6 +12939,33 @@ class MainWindow(QtWidgets.QMainWindow):
             cb_show_internal.hide()
         form_prefs.addWidget(_settings_row(self._t("全盘写入校验", "Disk write verify"), self._t("写后默认 SHA256 校验", "SHA256 verify after write by default"), cb_mem_verify))
         form_prefs.addWidget(_settings_row(self._t("全盘写入 dry-run", "Disk write dry-run"), self._t("默认只预演不写盘", "Preview-only by default"), cb_mem_dry))
+        # Drive-letter controls moved here from the device toolbar.
+        row_hide_letters = QtWidgets.QWidget()
+        hide_lay = QtWidgets.QVBoxLayout(row_hide_letters)
+        hide_lay.setContentsMargins(0, 0, 0, 0)
+        hide_lay.setSpacing(4)
+        hide_lay.addWidget(self.cb_hide_drive_letters)
+        row_hide_btns = QtWidgets.QHBoxLayout()
+        row_hide_btns.setContentsMargins(0, 0, 0, 0)
+        row_hide_btns.setSpacing(8)
+        row_hide_btns.addWidget(self.lb_hide_letters_status)
+        row_hide_btns.addWidget(self.btn_restore_drive_letters)
+        row_hide_btns.addStretch(1)
+        hide_lay.addLayout(row_hide_btns)
+        self.cb_hide_drive_letters.show()
+        self.lb_hide_letters_status.show()
+        self.btn_restore_drive_letters.show()
+        form_prefs.addWidget(
+            _settings_row(
+                self._t("烧录器盘符", "Reader drive letters"),
+                self._t(
+                    "插入烧录器时自动隐藏其盘符（需管理员权限），拔出或退出时恢复。",
+                    "Hide the reader's drive letters on insertion (requires admin); restored on unplug or exit.",
+                ),
+                row_hide_letters,
+            )
+        )
+        self._update_hide_letters_status()
         cb_auto_mipi = QtWidgets.QCheckBox()
         cb_auto_mipi.setChecked(self._hw_auto_probe_mipi())
         cb_auto_u3 = QtWidgets.QCheckBox()
@@ -7569,6 +12991,31 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         )
         apply_tip(combo_speed, "settings_combo_speed", lang_zh=self._lang_zh())
+        # 后台提醒：只在窗口最小化 / 失焦时生效，所以默认开启。
+        cb_notify_sound = QtWidgets.QCheckBox()
+        cb_notify_sound.setChecked(self._notifier.sound_enabled())
+        cb_notify_flash = QtWidgets.QCheckBox()
+        cb_notify_flash.setChecked(self._notifier.flash_enabled())
+        form_prefs.addWidget(
+            _settings_row(
+                self._t("通知提示音", "Notification sound"),
+                self._t(
+                    "窗口最小化或不在前台时，收到消息与任务结束播放提示音（任务完成音与消息音不同）。",
+                    "Play a sound when a message arrives or a task ends while minimized or in the background (task chime differs from the message tone).",
+                ),
+                cb_notify_sound,
+            )
+        )
+        form_prefs.addWidget(
+            _settings_row(
+                self._t("任务栏闪烁提醒", "Flash taskbar"),
+                self._t(
+                    "窗口最小化或不在前台时，任务栏图标闪烁直到回到窗口。",
+                    "Flash the taskbar icon until you return to the window while minimized or in the background.",
+                ),
+                cb_notify_flash,
+            )
+        )
         apply_tip(combo_lang, "settings_combo_lang", lang_zh=self._lang_zh())
         apply_tip(combo_update_ch, "settings_combo_update_channel", lang_zh=self._lang_zh())
         apply_tip(cb_eta, "settings_cb_eta", lang_zh=self._lang_zh())
@@ -7577,6 +13024,8 @@ class MainWindow(QtWidgets.QMainWindow):
         apply_tip(cb_mem_dry, "settings_cb_mem_dry", lang_zh=self._lang_zh())
         apply_tip(cb_auto_mipi, "settings_cb_auto_probe_mipi", lang_zh=self._lang_zh())
         apply_tip(cb_auto_u3, "settings_cb_auto_probe_emmc_u3", lang_zh=self._lang_zh())
+        apply_tip(cb_notify_sound, "settings_cb_notify_sound", lang_zh=self._lang_zh())
+        apply_tip(cb_notify_flash, "settings_cb_notify_flash", lang_zh=self._lang_zh())
         prefs_outer.addWidget(prefs_card)
         prefs_outer.addStretch(1)
 
@@ -7739,10 +13188,10 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_cloud_graph.clicked.connect(_on_open_graph)
         _refresh_cloud_quota_ui()
 
-        tabs.addTab(page_paths, self._t("路径设置", "Paths"))
-        tabs.addTab(page_prefs, self._t("首选项", "Preferences"))
-        tabs.addTab(page_cloud, self._t("云同步", "Cloud Sync"))
-        outer.addWidget(tabs)
+        tabs.addTab(_scrollable(page_paths), self._t("路径设置", "Paths"))
+        tabs.addTab(_scrollable(page_prefs), self._t("首选项", "Preferences"))
+        tabs.addTab(_scrollable(page_cloud), self._t("云同步", "Cloud Sync"))
+        outer.addWidget(tabs, 1)
 
         row_actions = QtWidgets.QHBoxLayout()
         btn_export = QtWidgets.QPushButton(self._t("导出设置", "Export Settings"))
@@ -7783,6 +13232,7 @@ class MainWindow(QtWidgets.QMainWindow):
             le_mem.setText(defaults["memory_dir"])
             le_backup.setText(defaults["backup_dir"])
             le_mipi.setText(defaults["mipi_dir"])
+            le_download.setText(defaults["download_dir"])
             idx = combo_speed.findData(defaults["speed_mode"])
             combo_speed.setCurrentIndex(idx if idx >= 0 else 2)
             cb_eta.setChecked(bool(defaults["eta_smooth"]))
@@ -7795,6 +13245,7 @@ class MainWindow(QtWidgets.QMainWindow):
             cb_auto_u3.setChecked(bool(defaults.get("auto_probe_emmc_u3", False)))
             idx_def_ch = combo_update_ch.findData(defaults.get("update_channel", "stable"))
             combo_update_ch.setCurrentIndex(idx_def_ch if idx_def_ch >= 0 else 0)
+            le_backend.setText(BACKEND_DEFAULT_BASE)
 
         btn_reset.clicked.connect(on_reset_defaults)
 
@@ -7805,6 +13256,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 "memory_io_dir": le_mem.text().strip(),
                 "backup_dir": le_backup.text().strip(),
                 "mipi_io_dir": le_mipi.text().strip(),
+                "download_dir": le_download.text().strip(),
                 "speed_mode": str(combo_speed.currentData() or "balanced"),
                 "language": str(combo_lang.currentData() or LANG_ZH),
                 "eta_smooth": bool(cb_eta.isChecked()),
@@ -7814,6 +13266,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 "update_channel": str(combo_update_ch.currentData() or "stable"),
                 "auto_probe_mipi": bool(cb_auto_mipi.isChecked()),
                 "auto_probe_emmc_u3": bool(cb_auto_u3.isChecked()),
+                "backend_base_url": le_backend.text().strip() or BACKEND_DEFAULT_BASE,
             }
 
         def _apply_settings_dict(data: Dict[str, Any], apply_paths: bool = True, apply_prefs: bool = True):
@@ -7824,6 +13277,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 le_mem.setText(str(data.get("memory_io_dir", le_mem.text().strip()) or le_mem.text().strip()))
                 le_backup.setText(str(data.get("backup_dir", le_backup.text().strip()) or le_backup.text().strip()))
                 le_mipi.setText(str(data.get("mipi_io_dir", le_mipi.text().strip()) or le_mipi.text().strip()))
+                le_download.setText(str(data.get("download_dir", le_download.text().strip()) or le_download.text().strip()))
             if apply_prefs:
                 mode = str(data.get("speed_mode", combo_speed.currentData() or "balanced"))
                 idx2 = combo_speed.findData(mode)
@@ -7845,6 +13299,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 ixu = combo_update_ch.findData(uch)
                 if ixu >= 0:
                     combo_update_ch.setCurrentIndex(ixu)
+                be = str(data.get("backend_base_url", le_backend.text().strip()) or "").strip()
+                if be:
+                    le_backend.setText(be)
 
         def on_export_settings():
             default_name = f"settings_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
@@ -7908,7 +13365,13 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_export.clicked.connect(on_export_settings)
         btn_import.clicked.connect(on_import_settings)
 
-        if dlg.exec() != QtWidgets.QDialog.Accepted:
+        accepted = dlg.exec() == QtWidgets.QDialog.Accepted
+        # The layout reparented the drive-letter widgets into the dialog; take them
+        # back before it is destroyed, otherwise they die with it.
+        for _w in (self.cb_hide_drive_letters, self.lb_hide_letters_status, self.btn_restore_drive_letters):
+            _w.setParent(self)
+            _w.hide()
+        if not accepted:
             return
         old_root = os.path.abspath(self._workspace_root())
         new_root = os.path.abspath(os.path.expanduser(le_workspace.text().strip()))
@@ -7916,15 +13379,18 @@ class MainWindow(QtWidgets.QMainWindow):
         mem_dir = le_mem.text().strip()
         backup_dir = le_backup.text().strip()
         mipi_dir = le_mipi.text().strip()
-        if (not new_root) or (not part_dir) or (not mem_dir) or (not backup_dir) or (not mipi_dir):
+        download_dir = le_download.text().strip()
+        if (not new_root) or (not part_dir) or (not mem_dir) or (not backup_dir) or (not mipi_dir) or (not download_dir):
             QtWidgets.QMessageBox.warning(self, self._t("提示", "Notice"), self._t("目录不能为空。", "Folder path cannot be empty."))
             return
 
+        # Manual root edits receive the same standard-folder remap as the picker.
         path_values = {
             "partition_io": part_dir,
             "memory_io": mem_dir,
             "backups": backup_dir,
             "mipi_io": mipi_dir,
+            "downloads": download_dir,
         }
         for name, current in list(path_values.items()):
             if os.path.normcase(os.path.abspath(current)) == os.path.normcase(os.path.join(old_root, name)):
@@ -7933,10 +13399,11 @@ class MainWindow(QtWidgets.QMainWindow):
         mem_dir = path_values["memory_io"]
         backup_dir = path_values["backups"]
         mipi_dir = path_values["mipi_io"]
+        download_dir = path_values["downloads"]
 
         try:
             platform_paths.ensure_workspace_layout(new_root)
-            for path in (part_dir, mem_dir, backup_dir, mipi_dir):
+            for path in (part_dir, mem_dir, backup_dir, mipi_dir, download_dir):
                 os.makedirs(path, exist_ok=True)
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, self._t("设置失败", "Settings Failed"), self._t(f"目录创建失败：{e}", f"Failed to create folder: {e}"))
@@ -7948,25 +13415,38 @@ class MainWindow(QtWidgets.QMainWindow):
             self._settings.setValue("paths/memory_io_dir", mem_dir)
             self._settings.setValue("paths/backup_dir", backup_dir)
             self._settings.setValue("paths/mipi_io_dir", mipi_dir)
+            self._settings.setValue("paths/download_dir", download_dir)
             self.combo_speed_mode.setCurrentIndex(combo_speed.currentIndex())
             self._eta_smooth_enabled = cb_eta.isChecked()
             self._set_language(str(combo_lang.currentData() or LANG_ZH), save=False)
             self.cb_mock.setChecked(cb_mock.isChecked())
             self.cb_mem_verify.setChecked(cb_mem_verify.isChecked())
             self.cb_mem_dry.setChecked(cb_mem_dry.isChecked())
-            self._settings.setValue(
-                "update/channel",
-                platform_paths.effective_update_channel(str(combo_update_ch.currentData() or "stable")),
-            )
+            self._settings.setValue("update/channel", str(combo_update_ch.currentData() or "stable"))
             self._settings.setValue("hw/auto_probe_mipi", bool(cb_auto_mipi.isChecked()))
             self._settings.setValue("hw/auto_probe_emmc_u3", bool(cb_auto_u3.isChecked()))
+            self._settings.setValue(SETTING_NOTIFY_SOUND, bool(cb_notify_sound.isChecked()))
+            self._settings.setValue(SETTING_NOTIFY_FLASH, bool(cb_notify_flash.isChecked()))
             self._settings.setValue("disks/show_internal", bool(cb_show_internal.isChecked()))
             self._sync_hw_auto_probe_timers()
             self._save_ui_preferences()
+            # 后端通道：保存后立即切到新地址，并刷新服务端下发的配置与实时通道。
+            new_backend = self._normalize_base_url(le_backend.text().strip() or BACKEND_DEFAULT_BASE)
+            if new_backend and new_backend != self._api_base():
+                self._backend_base_url = new_backend
+                self._settings.setValue("backend/base_url", new_backend)
+                sse = getattr(self, "_sse_client", None)
+                if sse is not None:
+                    try:
+                        sse.update_base_url(self._api_base())
+                    except Exception:
+                        pass
+                self.append_log(self._t(f"[后端] 通道已切换：{new_backend}", f"[Backend] Channel switched: {new_backend}"))
+                self._refresh_client_config_from_backend()
             self.append_log(
                 self._t(
-                    f"设置已保存：工作区={new_root}，分区目录={part_dir}，全盘读写目录={mem_dir}，备份目录={backup_dir}，MiPi工作区={mipi_dir}",
-                    f"Settings saved: workspace={new_root}, partition={part_dir}, full_disk_io={mem_dir}, backup={backup_dir}, mipi={mipi_dir}",
+                    f"设置已保存：工作区={new_root}，分区目录={part_dir}，全盘读写目录={mem_dir}，备份目录={backup_dir}，MiPi工作区={mipi_dir}，下载目录={download_dir}",
+                    f"Settings saved: workspace={new_root}, partition={part_dir}, full_disk_io={mem_dir}, backup={backup_dir}, mipi={mipi_dir}, downloads={download_dir}",
                 )
             )
             if getattr(self, "_file_graph_page", None) is not None:
@@ -7989,10 +13469,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     f"工作区已更改：\n{old_root}\n→\n{new_root}\n\n是否将旧工作区中的文件和文件夹复制到新工作区？\n新位置已有同名文件将跳过，不会覆盖。",
                     f"Workspace changed:\n{old_root}\n→\n{new_root}\n\nCopy files and folders from the old workspace?\nExisting target files will be skipped, not overwritten.",
                 ),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.Yes,
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes,
             )
-            == QtWidgets.QMessageBox.Yes
+            == QtWidgets.QMessageBox.StandardButton.Yes
         )
         if not migrate:
             _finish_settings_save()
@@ -8054,10 +13534,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         "迁移已完成。是否删除原工作区中已成功复制的内容？\n跳过或未复制的内容会保留。",
                         "Migration is complete. Delete successfully copied content from the old workspace?\nSkipped or uncopied content will remain.",
                     ),
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                    QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.No,
                 )
-                == QtWidgets.QMessageBox.Yes
+                == QtWidgets.QMessageBox.StandardButton.Yes
             )
             if delete_old:
                 removed = _delete_copied_workspace_entries(old_root, stats)
@@ -8077,6 +13557,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings.setValue("auth/user_id", self._auth_user_id)
         self._settings.setValue("auth/user_name", self._auth_user_name)
         self._settings.setValue("auth/login_email", self._auth_login_email)
+        self._settings.setValue("auth/avatar_url", self._auth_avatar_url)
         self._settings.setValue("auth/license_status", self._license_status)
         self._settings.setValue("auth/license_expire_at", self._license_expire_at)
         self._settings.setValue("auth/license_features_json", json.dumps(self._license_features, ensure_ascii=False))
@@ -8088,6 +13569,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._auth_user_id = ""
         self._auth_user_name = ""
         self._auth_login_email = ""
+        self._auth_avatar_url = ""
         self._license_status = "unlicensed"
         self._license_expire_at = ""
         self._license_features = []
@@ -8100,12 +13582,194 @@ class MainWindow(QtWidgets.QMainWindow):
         self._device_bound = True
         self._settings.remove("auth/last_online_ok_at")
         self._settings.remove("auth/login_email")
+        self._settings.remove("auth/avatar_url")
         self._save_auth_state()
         self._refresh_auth_account_button()
         self._refresh_action_buttons_by_state()
 
     def _record_online_session_ok(self) -> None:
         self._settings.setValue("auth/last_online_ok_at", float(time.time()))
+        # 每次联网校验成功都说明当前通道可用，顺手记进「最近可用通道」。
+        self._remember_backend_channel(self._api_base())
+
+    def _start_sse_client(self) -> None:
+        """登录后启动 / 重启 SSE 后台线程。"""
+        if not self._auth_access_token:
+            return
+        if getattr(self, "_shutting_down", False):
+            # A late timer firing during close must not resurrect the thread we just
+            # stopped in closeEvent (a running QThread at teardown aborts the process).
+            return
+        try:
+            from ui.sse_client import SSEClient
+        except Exception as e:
+            print(f"[sse] import failed: {e}", flush=True)
+            return
+        if getattr(self, "_sse_client", None) is None:
+            self._sse_client = SSEClient(
+                base_url=self._api_base(),
+                get_token=lambda: str(self._auth_access_token or ""),
+                parent=self,
+            )
+            self._sse_client.message_received.connect(self._on_sse_event)
+            self._sse_client.state_changed.connect(self._on_sse_state)
+        else:
+            self._sse_client.update_base_url(self._api_base())
+        try:
+            self._sse_client.start()
+        except Exception as e:
+            print(f"[sse] start failed: {e}", flush=True)
+
+    def _on_sse_state(self, state: str) -> None:
+        if state == "connected":
+            self.append_log(self._t("[消息] 已连接实时通道。", "[Messages] realtime channel connected."))
+            # 断线期间的事件会丢，重连即对账一次
+            self._sync_messages_unread()
+        elif state == "reconnecting":
+            pass
+        elif state == "auth_expired":
+            # 401 不是网络抖动：先刷新令牌，失败就清登录，否则会一直空转。
+            self._recover_sse_auth()
+        elif state == "stopped":
+            self.append_log(self._t("[消息] 实时通道已断开。", "[Messages] realtime channel stopped."))
+
+    def _recover_sse_auth(self) -> None:
+        """SSE 收到 401 后的恢复：后台刷新令牌，成功则重连，失败则清登录并提示。
+
+        刷新放在后台线程（``_api_request`` 最长等 15s），但**所有状态与弹窗都在 UI 线程**：
+        ``_work`` 只发请求并原样返回结果，不碰 ``_auth_*``、不弹框，避免跨线程改状态。
+        """
+        if getattr(self, "_sse_auth_recovering", False):
+            return
+        self._sse_auth_recovering = True
+        refresh_token = str(getattr(self, "_auth_refresh_token", "") or "")
+
+        def _work():
+            if not refresh_token:
+                return {"error_code": "AUTH_004", "message": "no refresh token"}
+            try:
+                r = self._api_request("POST", "/auth/refresh", {"refresh_token": refresh_token}, timeout=15)
+                data = r.get("data") if isinstance(r, dict) else None
+                return data if isinstance(data, dict) else {"error_code": "AUTH_004", "message": "empty"}
+            except ApiHttpError as e:
+                return {"error_code": str(e.code or ""), "message": str(e)}
+            except Exception as e:  # noqa: BLE001
+                return {"error_code": "", "message": str(e)}
+
+        def _done(res, err, _th):
+            self._sse_auth_recovering = False
+            data = res if isinstance(res, dict) else {}
+            tok = str(data.get("access_token") or "").strip()
+            if err is None and tok:
+                self._auth_access_token = tok
+                if data.get("refresh_token"):
+                    self._auth_refresh_token = str(data.get("refresh_token") or "")
+                self._save_auth_state()
+                self.append_log(self._t("[消息] 登录已续期，正在重连实时通道。", "[Messages] Session renewed; reconnecting."))
+                self._start_sse_client()
+                return
+            code = str(data.get("error_code") or "")
+            if code in {"LIC_003", "LIC_004"}:
+                self._force_logout_device_unbound()
+                return
+            # 刷新令牌也无效：与云接口共用同一套处理（清登录 + 只提示一次）。
+            self._on_session_expired()
+
+        self._run_in_thread(_work, _done)
+
+    def _on_sse_event(self, payload: dict) -> None:
+        evt = str(payload.get("event") or "")
+        data = payload.get("data") or {}
+        # 未读先做一次乐观 +1（界面立刻有反馈），再向服务端对账。
+        # 只累加不对账会漂移：重复事件、别处已读、断线重连都会让数字只增不减。
+        if evt == "message":
+            self._msg_unread["peer"] = self._msg_unread.get("peer", 0) + 1
+        elif evt == "system":
+            self._msg_unread["system"] = self._msg_unread.get("system", 0) + 1
+        # friend_request / friend_accepted 不算消息未读：它们由好友页自己的红点表达，
+        # 以前也往 peer 上加，导致铃铛永远清不掉。
+        if evt in {"message", "system"}:
+            # 后台（最小化 / 失焦）才闪烁与响铃；前台已经有角标反馈，不打扰。
+            self._notifier.message()
+        self._refresh_messages_badge()
+        if evt in {"message", "system"}:
+            self._sync_messages_unread()
+        # 转发到好友页 / 已打开聊天 / 抽屉
+        for dlg in list(getattr(self, "_open_chats", {}).values()):
+            try:
+                dlg.on_sse_event(payload)
+            except Exception:
+                pass
+        drawer = getattr(self, "_msg_drawer", None)
+        if drawer is not None and drawer.isVisible():
+            try:
+                drawer.refresh()
+            except Exception:
+                pass
+
+    def _refresh_messages_badge(self) -> None:
+        total = int(self._msg_unread.get("system", 0)) + int(self._msg_unread.get("peer", 0))
+        if not hasattr(self, "_msg_unread_label"):
+            return
+        if total > 0:
+            self._msg_unread_label.setText(str(min(total, 99)) if total < 100 else "99+")
+            self._msg_unread_label.setVisible(True)
+            # 把数字放在铃铛右上角
+            self._msg_unread_label.adjustSize()
+            self._msg_unread_label.move(self.btn_messages.width() - self._msg_unread_label.width() - 2, 2)
+        else:
+            self._msg_unread_label.setVisible(False)
+
+    def _on_click_messages_btn(self) -> None:
+        """铃铛点击：切换抽屉。未登录时不响应。"""
+        if not self._auth_access_token:
+            return
+        if not hasattr(self, "_msg_drawer") or self._msg_drawer is None:
+            return
+        if self._msg_drawer.isVisible():
+            self._msg_drawer.hide()
+            return
+        self._msg_drawer.position_under_bell(self.btn_messages)
+        self._msg_drawer.refresh()
+        self._msg_drawer.show()
+        self._msg_drawer.raise_()
+        # 打开抽屉先把本地角标收掉，再与服务端对账：
+        # 服务端仍有未读时角标会重新出现，不会「开了抽屉还假装已读」。
+        self._msg_unread = {"system": 0, "peer": 0}
+        self._refresh_messages_badge()
+        self._sync_messages_unread()
+
+    def _sync_messages_unread(self) -> None:
+        """用 ``GET /messages/unread`` 覆盖本地未读计数。
+
+        本地计数器只在 SSE 事件里累加，没有对账就会只增不减（重复事件、
+        别处已读、断线重连都会漂移），表现为铃铛一直有提示。
+        """
+        token = str(getattr(self, "_auth_access_token", "") or "")
+        if not token or not hasattr(self, "_msg_unread"):
+            return
+        if getattr(self, "_msg_unread_syncing", False):
+            return
+        self._msg_unread_syncing = True
+
+        def _work():
+            return self._api_request("GET", "/messages/unread", None, token, timeout=12)
+
+        def _done(res, err, _th):
+            self._msg_unread_syncing = False
+            if err is not None or not isinstance(res, dict) or res.get("error"):
+                return
+            data = res.get("data") or {}
+            try:
+                self._msg_unread = {
+                    "system": int(data.get("system_unread") or 0),
+                    "peer": int(data.get("peer_unread_conversations") or 0),
+                }
+            except (TypeError, ValueError):
+                return
+            self._refresh_messages_badge()
+
+        self._run_in_thread(_work, _done)
 
     def _sync_license_from_api_data(self, data: Dict[str, Any]) -> None:
         self._license_status = str(data.get("status") or "unlicensed")
@@ -8137,6 +13801,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _force_logout_device_unbound(self, reason: str = "") -> None:
         self._clear_auth_state()
+        # 已经提示过了：避免随后同一轮的「登录过期」再弹一次
+        self._session_expired_handled = True
         tip = reason or self._t(
             "本设备已从账号解绑或被其他登录顶替，本地登录已清除，请重新登录。",
             "This device was unbound or replaced; local login cleared. Please sign in again.",
@@ -8151,9 +13817,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _apply_login_success(self, data: Dict[str, Any], email: str = "") -> None:
         self._auth_access_token = str(data.get("access_token") or "")
         self._auth_refresh_token = str(data.get("refresh_token") or "")
+        # 新会话：清掉上一轮的过期标记，否则这次过期后不会再提示
+        self._session_expired_handled = False
         user = data.get("user") or {}
         self._auth_user_id = str(user.get("id") or "")
         self._auth_user_name = str(user.get("display_name") or "")
+        self._auth_avatar_url = str(user.get("avatar_url") or "")
         if email:
             self._auth_login_email = email
         self._record_online_session_ok()
@@ -8161,7 +13830,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_license_silent()
         self._refresh_auth_account_button()
         self._refresh_action_buttons_by_state()
+        self._refresh_local_avatars()
         self._register_gift_granted = bool(data.get("register_gift_granted"))
+        # 启动 / 重启 SSE 客户端
+        try:
+            self._start_sse_client()
+        except Exception:
+            pass
+        # 登录后立刻对齐一次未读，避免铃铛沿用上一账号/上一会话的数字
+        try:
+            self._sync_messages_unread()
+        except Exception:
+            pass
 
     def _prompt_complete_login_after_limit(
         self,
@@ -8738,12 +14418,218 @@ class MainWindow(QtWidgets.QMainWindow):
     def _auth_is_licensed(self) -> bool:
         return bool(self._auth_access_token) and (self._license_status or "").lower() == "active"
 
-    def closeEvent(self, event):  # noqa: N802
+    def _shutdown_steps(self) -> List[Tuple[str, str, Any]]:
+        """关闭时的收尾步骤：(中文, English, 可调用对象)。
+
+        顺序有讲究：先停设备轮询与盘符还原（同步、必须早做），再停 SSE，
+        最后等后台线程。整体在后台线程里跑，前台只显示进度。
+        """
+        zh_en = self._t
+        steps: List[Tuple[str, str, Any]] = []
+
+        def _stop_poll() -> None:
+            if hasattr(self, "_device_conn_poll_timer"):
+                self._device_conn_poll_timer.stop()
+
+        steps.append((zh_en("正在停止设备轮询…", "Stopping device polling…"), "", _stop_poll))
+
+        def _restore_letters() -> None:
+            if self._hidden_letters_by_serial and _disk_backend_is_admin():
+                for key, saved in list(self._hidden_letters_by_serial.items()):
+                    for d in self._disks or []:
+                        if self._reader_serial_key(d) == key:
+                            _restore_drive_letters(d, saved)
+                            self._hidden_letters_by_serial.pop(key, None)
+                            break
+
+        steps.append((zh_en("正在还原盘符…", "Restoring drive letters…"), "", _restore_letters))
+
+        def _stop_sse() -> None:
+            sse = getattr(self, "_sse_client", None)
+            if sse is not None:
+                sse.stop()
+                self._sse_client = None
+
+        steps.append((zh_en("正在断开实时通道…", "Closing realtime channel…"), "", _stop_sse))
+
+        def _wait_threads() -> None:
+            threads = []
+            if getattr(self, "_device_info_thread", None) is not None:
+                threads.append(self._device_info_thread)
+            try:
+                from ui.msg_api import active_job_threads
+
+                threads.extend(active_job_threads())
+            except Exception:
+                pass
+            for th in threads:
+                if th is not None and th.isRunning():
+                    th.quit()
+                    th.wait(250)
+            wait_for_host_bg_jobs(400)
+
+        steps.append((zh_en("正在结束后台任务…", "Finishing background tasks…"), "", _wait_threads))
+        return steps
+
+    def _run_shutdown_async(self, event) -> None:
+        """后台收尾 + 前台关闭窗：用户立刻看到进度，而不是一个不动的窗口。
+
+        收尾里有阻塞调用（等待线程、还原盘符），放在 GUI 线程会让关闭窗无法重绘；
+        这里用 QThread 跑步骤，主线程保持事件循环以绘制转圈与文案，完成后才真正关闭。
+        """
+        # 关闭窗：复用启动 splash 的观感（品牌 + 转圈 + 状态行）
+        closer: Optional[QtWidgets.QWidget] = None
+        rows: List[Tuple[str, Any]] = []
         try:
-            self._cloud_push_device_snapshot_silent()
+            from ui.splash import SplashWindow
+
+            closer = SplashWindow(
+                app_name=self._t(APP_NAME, f"{APP_NAME} (English)"),
+                app_version=APP_VERSION,
+                icon_path=APP_ICON_PATH,
+            )
+            closer.setWindowTitle(self._t("正在关闭", "Closing"))
+            closer.set_busy()
+            closer.set_status(self._t("正在关闭…", "Closing…"))
+            closer.show()
+            closer.raise_()
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        except Exception:
+            closer = None
+        self._closing_window = closer
+        self._closing_done = False
+
+        steps = self._shutdown_steps()
+
+        class _Closer(QtCore.QObject):
+            progress = QtCore.Signal(int, str)
+            finished = QtCore.Signal()
+
+            def run(self) -> None:
+                total = max(1, len(steps))
+                for i, (zh, _en, fn) in enumerate(steps, start=1):
+                    self.progress.emit(int(i * 100 / total), zh)
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                self.finished.emit()
+
+        # 有事件循环才做「后台收尾 + 关闭窗」；没有（冒烟脚本、单元测试里直接 close()）
+        # 就同步跑完并放行，否则线程收不到 queued 信号，close() 会永远等不到 quit()。
+        app = QtWidgets.QApplication.instance()
+        if app is None or not getattr(app, "_uavrc_exec_running", False):
+            for _zh, _en, fn in steps:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            self._closing_done = True
+            if closer is not None:
+                try:
+                    closer.finish()
+                except Exception:
+                    pass
+            event.accept()
+            return
+
+        th = QtCore.QThread()
+        hold_bg_thread(th)
+        worker = _Closer()
+        worker.moveToThread(th)
+        # PySide 对绑定的 Python 方法只持弱引用：worker 若是局部变量，函数一返回就被 GC，
+        # 线程起来了也什么都不执行（表现为关闭窗一直转圈）。挂到 self 上保活。
+        self._closing_worker = worker
+        closer_ref = {"w": closer}
+
+        # 接收者必须是**活在 GUI 线程里的 QObject**：普通函数/闭包作接收者时，
+        # PySide 以发送者线程为上下文，槽会在收尾线程里执行，跨线程操作关闭窗直接死锁。
+        class _CloserUi(QtCore.QObject):
+            @QtCore.Slot(int, str)
+            def on_progress(self, _pct: int, text: str) -> None:
+                w = closer_ref["w"]
+                if w is not None:
+                    try:
+                        w.set_status(text)
+                    except Exception:
+                        pass
+
+            @QtCore.Slot()
+            def on_finished(self) -> None:
+                # 不能在 worker 的 finished 槽里 wait 它自己所在的线程：会自锁。
+                # quit() 让线程的事件循环退出，run() 返回后线程自然结束。
+                try:
+                    th.quit()
+                except Exception:
+                    pass
+                w = closer_ref["w"]
+                closer_ref["w"] = None
+                if w is not None:
+                    try:
+                        w.finish()
+                    except Exception:
+                        pass
+                try:
+                    self.hide()
+                except Exception:
+                    pass
+                # 标记放在真正收尾之后：看门狗据此判断是否真的完成了。
+                self._closing_done = True
+                app.quit()
+                # quit() 只结束最外层事件循环；若此刻正处在嵌套循环里（模态框、
+                # 等待对话框等），进程并不会退出。窗口已经 hide 且 _closing_done 已真，
+                # 看门狗不会再兜底，就会留下一个「无窗口却占着单实例套接字」的进程，
+                # 用户表现为再也打不开软件。这里无条件补一刀。
+                def _force_exit() -> None:
+                    print("[close] quit() did not exit; forcing", flush=True)
+                    try:
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                    os._exit(0)
+
+                QtCore.QTimer.singleShot(1500, _force_exit)
+
+        ui = _CloserUi()
+        self._closing_ui = ui
+        _queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.progress.connect(ui.on_progress, _queued)
+        worker.finished.connect(ui.on_finished, _queued)
+        th.started.connect(worker.run)
+        th.finished.connect(lambda: release_bg_thread(th))
+        th.start()
+        # 看门狗：任何一步意外阻塞（例如又出现自等待）都不能让关闭窗停住不动。
+        # 到点仍没完成就直接结束进程，用户看到的是「关闭完成」，而不是卡死的窗口。
+        def _watchdog() -> None:
+            if getattr(self, "_closing_done", False):
+                return
+            print("[close] shutdown watchdog fired; exiting", flush=True)
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
+
+        QtCore.QTimer.singleShot(4000, _watchdog)
+        # 主窗口立刻让位，只留关闭窗：用户看到的是「正在关闭」，而不是一个不动的界面。
+        try:
+            self.hide()
         except Exception:
             pass
-        super().closeEvent(event)
+        event.ignore()
+
+    def closeEvent(self, event):  # noqa: N802
+        # Stop reacting to device changes: restoring letters below fires
+        # WM_DEVICECHANGE, and starting a worker thread while closing aborts the process.
+        self._shutting_down = True
+        if getattr(self, "_closing_started", False):
+            # 收尾进行中再次收到关闭（连续点 X / Alt+F4）：忽略，避免重复起线程。
+            event.ignore()
+            return
+        self._closing_started = True
+        self._run_shutdown_async(event)
 
     def _sync_license_silent(self) -> bool:
         """Pull /licenses/current; auto-refresh on AUTH_006. Returns True if still logged in."""
@@ -8928,6 +14814,185 @@ class MainWindow(QtWidgets.QMainWindow):
         while b.endswith("/"):
             b = b[:-1]
         return b
+
+    # ----- 后端通道：地址归一、健康探测与「最近可用通道」记忆 -----
+    MAX_KNOWN_BACKENDS = 5
+
+    @staticmethod
+    def _normalize_base_url(url: str) -> str:
+        b = (url or "").strip()
+        while b.endswith("/"):
+            b = b[:-1]
+        return b
+
+    def _known_good_channels(self) -> List[Dict[str, Any]]:
+        """历史上探测通过的通道，按最近成功时间倒序，最多 5 条。"""
+        try:
+            raw = self._settings.value("backend/known_good", "[]")
+            data = json.loads(str(raw or "[]"))
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        rows: List[Dict[str, Any]] = []
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+            url = self._normalize_base_url(str(it.get("url") or ""))
+            if not url:
+                continue
+            try:
+                ok_at = float(it.get("last_ok_at") or 0)
+            except Exception:
+                ok_at = 0.0
+            try:
+                latency = int(it.get("latency_ms") or 0)
+            except Exception:
+                latency = 0
+            rows.append({"url": url, "last_ok_at": ok_at, "latency_ms": latency})
+        rows.sort(key=lambda r: r["last_ok_at"], reverse=True)
+        return rows[: self.MAX_KNOWN_BACKENDS]
+
+    def _remember_backend_channel(self, url: str, latency_ms: int = 0) -> None:
+        """通讯成功后记一笔：同地址去重并置顶，超出上限的旧记录丢弃。"""
+        target = self._normalize_base_url(url)
+        if not target:
+            return
+        try:
+            rows = [r for r in self._known_good_channels() if r.get("url") != target]
+            rows.insert(
+                0,
+                {"url": target, "last_ok_at": time.time(), "latency_ms": max(0, int(latency_ms or 0))},
+            )
+            self._settings.setValue(
+                "backend/known_good",
+                json.dumps(rows[: self.MAX_KNOWN_BACKENDS], ensure_ascii=False),
+            )
+        except Exception:
+            pass
+
+    def _probe_backend(self, url: str, timeout: int = 4) -> Tuple[bool, int, str]:
+        """GET {base}/health。返回 (是否连通, 往返毫秒, 失败原因)。"""
+        base = self._normalize_base_url(url)
+        if not base:
+            return False, 0, self._t("地址为空", "Empty address")
+        started = time.time()
+        try:
+            req = urllib.request.Request(
+                f"{base}/health",
+                headers={"X-Request-Id": f"probe_{int(started * 1000)}"},
+                method="GET",
+            )
+            with urlopen_verified(req, timeout=timeout) as resp:
+                resp.read()
+            return True, int((time.time() - started) * 1000), ""
+        except Exception as e:  # noqa: BLE001 - 探测失败不该抛到 UI
+            return False, 0, str(e)
+
+    def _probe_backend_candidates(self, current: str, timeout: int = 3) -> Optional[str]:
+        """当前地址不通时按「最近可用通道」找备选；都不通返回 None。"""
+        cur = self._normalize_base_url(current)
+        ok, _ms, _err = self._probe_backend(cur, timeout=timeout)
+        if ok:
+            return cur
+        tried = 0
+        for row in self._known_good_channels():
+            url = str(row.get("url") or "")
+            if not url or url == cur:
+                continue
+            tried += 1
+            if tried > 3:
+                break
+            ok, _ms, _err = self._probe_backend(url, timeout=timeout)
+            if ok:
+                return url
+        return None
+
+    def _relative_time_text(self, epoch: float) -> str:
+        """把时间戳说成人话（刚刚 / 12 分钟前 / 3 天前）。"""
+        try:
+            delta = max(0, int(time.time() - float(epoch or 0)))
+        except Exception:
+            delta = 0
+        if delta < 60:
+            return self._t("刚刚", "just now")
+        if delta < 3600:
+            m = delta // 60
+            return self._t(f"{m} 分钟前", f"{m} min ago")
+        if delta < 86400:
+            h = delta // 3600
+            return self._t(f"{h} 小时前", f"{h} h ago")
+        d = delta // 86400
+        return self._t(f"{d} 天前", f"{d} d ago")
+
+    def _avatar_cache_path(self, url: str) -> str:
+        """头像本地缓存路径：按 URL 摘要命名，换头像即换文件名。"""
+        digest = hashlib.sha256((url or "").encode("utf-8")).hexdigest()[:20]
+        folder = os.path.join(CACHE_DIR, "avatars")
+        return os.path.join(folder, f"{digest}.png")
+
+    def _avatar_image_for_url(self, url: str) -> Optional[QtGui.QImage]:
+        """从本地缓存读头像；没有就返回 None（调用方可回退到首字母）。"""
+        u = str(url or "").strip()
+        if not u:
+            return None
+        try:
+            path = self._avatar_cache_path(u)
+            if not os.path.isfile(path):
+                return None
+            img = QtGui.QImage(path)
+            return None if img.isNull() else img
+        except Exception:
+            return None
+
+    def _request_avatar(self, url: str, on_loaded=None) -> None:
+        """后台拉取头像写入缓存；已缓存则直接回调，不重复下载。"""
+        u = str(url or "").strip()
+        if not u:
+            return
+        cached = self._avatar_image_for_url(u)
+        if cached is not None:
+            if on_loaded is not None:
+                on_loaded(cached)
+            return
+        if u in self._avatar_inflight:
+            return
+        self._avatar_inflight.add(u)
+        full_url = u if u.lower().startswith("http") else f"{self._api_base()}{u}"
+        token = self._auth_access_token or ""
+
+        def work():
+            req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"} if token else {})
+            with urlopen_verified(req, timeout=15) as resp:
+                return resp.read()
+
+        def done(data, err, _th):
+            self._avatar_inflight.discard(u)
+            if err or not data:
+                return
+            try:
+                path = self._avatar_cache_path(u)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = path + ".partial"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            except Exception:
+                return
+            img = self._avatar_image_for_url(u)
+            if img is not None and on_loaded is not None:
+                try:
+                    on_loaded(img)
+                except RuntimeError:
+                    pass  # 控件已销毁
+
+        self._run_in_thread(work, done)
+
+    def _refresh_local_avatars(self) -> None:
+        """本人头像变化后重新拉取并刷新账号按钮。"""
+        if not self._auth_avatar_url:
+            return
+        self._request_avatar(self._auth_avatar_url, lambda _img: self._refresh_auth_account_button())
 
     def _refresh_auth_account_button(self) -> None:
         """顶部仅保留一个账号按钮：未登录显示「登录/授权」，已登录显示邮箱/昵称与授权简态。"""
@@ -9207,7 +15272,8 @@ class MainWindow(QtWidgets.QMainWindow):
                         }
                     )
 
-        th = QtCore.QThread(self)
+        th = QtCore.QThread()
+        hold_bg_thread(th)
         worker = _MipiProbeWorker()
         worker.moveToThread(th)
         self._mipi_probe_thread = th
@@ -9223,6 +15289,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 th.wait(1000)
             except Exception:
                 pass
+            release_bg_thread(th)
 
         th.started.connect(worker.run)
         worker.finished.connect(_done)
@@ -9232,12 +15299,25 @@ class MainWindow(QtWidgets.QMainWindow):
         if not hasattr(self, "lb_device_summary_title"):
             return
         d = self.current_disk()
+        if hasattr(self, "device_empty_state"):
+            # Empty state replaces the detail card only while nothing is selected.
+            self.device_empty_state.setVisible(d is None)
+            self.device_detail_card.setVisible(d is not None)
+            # The card now lives inside a scroll area: hiding the card alone would leave
+            # the empty scroll frame occupying the page.
+            if hasattr(self, "device_detail_scroll"):
+                self.device_detail_scroll.setVisible(d is not None)
+            if d is None:
+                ico = _main_nav_monochrome_icon("device", size=40, selected=False)
+                self.lb_empty_icon.setPixmap(ico.pixmap(40, 40))
         if not d:
             self.lb_device_summary_title.setText(self._t("未选择设备", "No device selected"))
             self.lb_device_summary_sub.setText(
                 self._t("请先在顶部扫描并选择物理磁盘。", "Scan and select a physical disk in the top bar.")
             )
             self._set_device_reader_badge(None)
+            if hasattr(self, "device_buy_row"):
+                self.device_buy_row.setVisible(False)
             if hasattr(self, "lb_device_page_intro"):
                 self.lb_device_page_intro.setText(
                     self._t(
@@ -9274,8 +15354,21 @@ class MainWindow(QtWidgets.QMainWindow):
                     self._t(
                         "点击「读取设备信息」可拉取更完整的硬件/分区摘要。",
                         "Click Read Device Info for a fuller hardware / partition summary.",
-            )
-        )
+                    )
+                )
+        if hasattr(self, "device_buy_row"):
+            if d.is_branded_reader():
+                if d.is_emmc_isp_plus():
+                    label_zh = f"购买 {EMMC_ISP_PLUS_NAME} / 配件"
+                    label_en = f"Buy {EMMC_ISP_PLUS_NAME} / accessories"
+                else:
+                    label_zh = f"购买 {EMMC_U3_PLUS_NAME} / 配件"
+                    label_en = f"Buy {EMMC_U3_PLUS_NAME} / accessories"
+                self.btn_device_buy.setText(self._t(label_zh, label_en))
+                self.btn_device_buy.setToolTip(self._t("打开官方商城对应产品页", "Open the product page in the official shop"))
+                self.device_buy_row.setVisible(True)
+            else:
+                self.device_buy_row.setVisible(False)
 
     def _refresh_device_info_panel(self) -> None:
         if not hasattr(self, "device_info_view"):
@@ -9377,6 +15470,18 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.warning(self, self._t("授权不足", "Insufficient License"), msg)
         return False
 
+    def _can_disconnect(self, d: Optional[DiskInfo]) -> bool:
+        """Only external USB devices may be safely detached.
+
+        Internal disks (SATA / NVMe / system drive) must never be offered: taking
+        them offline would break the running OS.
+        """
+        if d is None:
+            return False
+        if d.is_branded_reader():
+            return True
+        return str(d.bus_type or "").upper() == "USB"
+
     def _refresh_action_buttons_by_state(self):
         has_parts = bool(self._gpt and (self._gpt.get("partitions") or []))
         has_disk = self.current_disk() is not None
@@ -9389,6 +15494,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_read_device_info.setEnabled(has_disk)
         if hasattr(self, "btn_detect_gpt"):
             self.btn_detect_gpt.setEnabled(has_disk and not self._gpt_detect_busy)
+        if hasattr(self, "btn_disconnect_device"):
+            can_disconnect = self._can_disconnect(d)
+            self.btn_disconnect_device.setEnabled(can_disconnect and not getattr(self, "_disconnect_busy", False))
+            if can_disconnect:
+                self.btn_disconnect_device.setToolTip(
+                    self._t(
+                        "安全断开：刷写缓存、卸载卷并使磁盘离线，之后再拔线更安全。",
+                        "Safe disconnect: flush cache, unmount volumes and take the disk offline before unplugging.",
+                    )
+                )
+            else:
+                self.btn_disconnect_device.setToolTip(
+                    self._t(
+                        "仅支持外接 USB 设备；内置硬盘不可断开。",
+                        "Only external USB devices can be disconnected; internal disks are excluded.",
+                    )
+                )
         self.btn_analyze.setEnabled(disk_online)
         if hasattr(self, "btn_read_device_info"):
             if self._device_info_busy:
@@ -9403,6 +15525,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_enabled_by_license(self.btn_dump_batch, has_parts and disk_online, "partition_read", extra_feature="batch_export")
         self._set_enabled_by_license(self.btn_backup_write, has_parts and disk_online, "partition_write")
         self._set_enabled_by_license(self.btn_batch_write, has_parts and disk_online, "batch_write")
+        if hasattr(self, "btn_erase"):
+            self._set_enabled_by_license(self.btn_erase, has_parts and disk_online, "partition_write")
+            self._set_enabled_by_license(self.btn_erase_batch, has_parts and disk_online, "batch_write")
         self._set_enabled_by_license(self.btn_restore_backup, has_parts and disk_online, "partition_write")
         self._set_enabled_by_license(self.btn_mem_read, has_disk and disk_online, "full_disk_read")
         self._set_enabled_by_license(self.btn_mem_write, has_disk and disk_online, "full_disk_write")
@@ -9411,6 +15536,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._act_check_all.setEnabled(has_parts and disk_online)
             self._act_check_invert.setEnabled(has_parts and disk_online)
             self._act_check_clear.setEnabled(has_parts and disk_online)
+            if hasattr(self, "_act_backup_all"):
+                self._act_backup_all.setEnabled(has_parts and disk_online)
+                self._act_backup_none.setEnabled(has_parts and disk_online)
         self._refresh_image_partition_buttons_state()
 
     def _refresh_image_partition_buttons_state(self) -> None:
@@ -9510,6 +15638,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 res = self._api_request("GET", "/config/client", None, None, timeout=timeout)
                 if isinstance(res, dict):
                     _apply(res)
+                    self._remember_backend_channel(self._api_base())
             except Exception:
                 pass
             return
@@ -9526,6 +15655,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if err is not None or not isinstance(res, dict):
                 return
             _apply(res)
+            self._remember_backend_channel(self._api_base())
 
         self._run_in_thread(_work, _done)
 
@@ -9561,6 +15691,184 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             url = getattr(self, "_legal_user_agreement_url", "") or LEGAL_USER_AGREEMENT_URL_FALLBACK
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+
+    def _open_shop_url(self, url: str = "") -> None:
+        """用系统浏览器打开官方商城。
+
+        走系统浏览器而不是内嵌 WebEngine：商城是外部站点，不需要进白名单，
+        也不会因为网页加载失败把桌面端拖住。
+        """
+        target = str(url or SHOP_HOME_URL).strip() or SHOP_HOME_URL
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(target))
+
+    def apply_login_link(self, email: str) -> None:
+        """网页 uavrc://login 只预填邮箱。已登录则把窗口带到前台。"""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if self._auth_access_token:
+            return
+        email = str(email or "").strip()
+        if email:
+            self._auth_login_email = email
+            self._settings.setValue("auth/login_email", email)
+        QtCore.QTimer.singleShot(0, self.on_open_auth_center)
+
+    def apply_desktop_auth_ticket(self, ticket: str) -> None:
+        """网页 uavrc://desktop-auth?ticket=：直接用 ticket 换 access/refresh。"""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        ticket = str(ticket or "").strip()
+        if not ticket:
+            return
+        if self._auth_access_token:
+            # 已登录：不静默丢弃，也不静默顶号，先让用户确认。
+            who = self._auth_login_email or self._auth_user_name or ""
+            reply = QtWidgets.QMessageBox.question(
+                self,
+                self._t("切换账号", "Switch account"),
+                self._t(
+                    f"本机当前已登录 {who}，是否切换为网页登录的账号？",
+                    f"This PC is signed in as {who}. Switch to the account from the website?",
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                self.append_log(
+                    self._t("[网页登录] 用户取消了账号切换。", "[Web login] user cancelled the account switch.")
+                )
+                return
+        self.append_log(self._t("[网页登录] 收到一次性票据，正在换取访问令牌…", "[Web login] received ticket; exchanging for access token…"))
+        # done_cb 由 _run_in_thread 以 (result, error, thread) 三参调用
+        self._run_in_thread(
+            lambda: self._exchange_web_ticket(ticket),
+            lambda res, err, _th: self._after_web_exchange(res, err, ticket),
+        )
+
+    def _exchange_web_ticket(self, ticket: str) -> Dict[str, Any]:
+        """url ticket 本身就是后端 /auth/web/desktop-callback 写下的 desktop ticket。
+
+        桌面端把它与本机 device_fingerprint 一起 POST /auth/web/exchange 即可换 access/refresh。
+        Worker.run 会把异常压成 RuntimeError（丢 code/detail），所以这里自己收敛成信封：
+        ``{"ok": True, "data": {...}}`` 或 ``{"ok": False, "code", "message", "detail"}``。
+        """
+        try:
+            res = self._api_request(
+                "POST",
+                "/auth/web/exchange",
+                {
+                    "ticket": ticket,
+                    "device_fingerprint": self._device_fp(),
+                    "agreement_version": self._legal_version or LEGAL_VERSION_FALLBACK,
+                },
+                timeout=10,
+            )
+        except ApiHttpError as ae:
+            return {"ok": False, "code": ae.code, "message": ae.message, "detail": ae.detail}
+        except Exception as e:
+            return {"ok": False, "code": "", "message": str(e), "detail": {}}
+        data = res.get("data") or {}
+        return {"ok": True, "data": data if isinstance(data, dict) else {}}
+
+    def _web_login_error_text(self, code: str, message: str = "") -> tuple[str, str]:
+        """把换票失败映射成中英文案（按错误码分支）。"""
+        if code == "AUTH_WEB_002":
+            return (
+                "网页登录票据已被使用，请在网页重新获取。",
+                "This web sign-in ticket was already used. Please retry from the website.",
+            )
+        if code == "AUTH_WEB_001":
+            return (
+                "网页登录票据无效或已过期（5 分钟），请在网页重新登录。",
+                "The web sign-in ticket is invalid or expired (5 min). Please sign in on the website again.",
+            )
+        if code == "AUTH_WEB_003":
+            return ("网页登录失败：设备标识缺失。", "Web sign-in failed: missing device identifier.")
+        if code in {"LIC_003", "LIC_004"}:
+            return ("网页登录失败：设备数已满。", "Web sign-in failed: device limit reached.")
+        tail = f"{code}: {message}" if code else message
+        return (f"网页登录失败：{tail}", f"Web sign-in failed: {tail}")
+
+    def _after_web_exchange(self, res: Any, err: Optional[Exception], ticket: str) -> None:
+        if err is not None:
+            zh, en = self._web_login_error_text("", str(err))
+            self.append_log(f"[网页登录] {zh}")
+            self._set_hint_if_any(zh, en, is_error=True)
+            return
+        if not isinstance(res, dict):
+            zh, en = ("网页登录失败：返回格式异常。", "Web sign-in failed: unexpected response.")
+            self.append_log(f"[网页登录] {zh}")
+            self._set_hint_if_any(zh, en, is_error=True)
+            return
+        if not res.get("ok"):
+            code = str(res.get("code") or "")
+            detail = res.get("detail") if isinstance(res.get("detail"), dict) else {}
+            # 设备位满：后端返回 409 + login_ticket，走与验证码登录相同的「踢一台」流程
+            if code in {"LIC_003", "LIC_004"} and detail.get("login_ticket"):
+                try:
+                    data = self._prompt_complete_login_after_limit(self, detail)
+                except Exception as e2:
+                    zh, en = self._web_login_error_text("", str(e2))
+                    self.append_log(f"[网页登录] {zh}")
+                    self._set_hint_if_any(zh, en, is_error=True)
+                    return
+                if data is None:
+                    self._set_hint_if_any(
+                        "已取消：设备位已满，未完成网页登录。",
+                        "Cancelled: device limit reached; web sign-in not completed.",
+                        is_error=True,
+                    )
+                    return
+                res = {"ok": True, "data": data}
+            else:
+                zh, en = self._web_login_error_text(code, str(res.get("message") or ""))
+                self.append_log(f"[网页登录] {zh}")
+                self._set_hint_if_any(zh, en, is_error=True)
+                return
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        if not data.get("access_token"):
+            zh, en = (
+                "网页登录失败：未取到访问令牌，请在网页重新登录。",
+                "Web sign-in failed: no access token returned. Please retry from the website.",
+            )
+            self.append_log(f"[网页登录] {zh}")
+            self._set_hint_if_any(zh, en, is_error=True)
+            return
+        email = str((data.get("user") or {}).get("email") or "")
+        self._apply_login_success(data, email=email)
+        if email:
+            self._auth_login_email = email
+        self.append_log(self._t("[网页登录] 已成功登录。", "[Web login] signed in."))
+        self._set_hint_if_any(f"网页登录成功：{email or ''}", f"Web sign-in complete: {email or ''}")
+        # 关闭可能已弹出的授权对话框
+        try:
+            for w in self.findChildren(QtWidgets.QDialog):
+                if w.objectName() == "authCenterDialog" or w.windowTitle() == self._t("登录与授权", "Login & License"):
+                    w.accept()
+                    break
+        except Exception:
+            pass
+
+    def _set_hint_if_any(self, zh: str, en: str, is_error: bool = False) -> None:
+        """在授权对话框里更新顶部提示；对话框没开时退回状态栏。
+
+        ``_set_action_hint`` 由 ``on_open_auth_center`` 挂到实例上（对话框关闭时清除），
+        所以这里以 ``hasattr`` 判断，并始终兜底到 ``statusBar``，避免提示丢失。
+        """
+        text = self._t(zh, en)
+        hint = getattr(self, "_set_action_hint", None)
+        if callable(hint):
+            if is_error:
+                hint(zh, en, is_error=True)
+            else:
+                hint(zh, en)
+            return
+        try:
+            self.statusBar().showMessage(text, 8000 if is_error else 5000)
+        except Exception:
+            pass
 
     @QtCore.Slot()
     def on_open_auth_center(self, start_page: str = ""):
@@ -9662,6 +15970,40 @@ class MainWindow(QtWidgets.QMainWindow):
         cb_legal.toggled.connect(_on_legal_toggled)
         login_btns.addWidget(btn_send)
         login_btns.addWidget(btn_verify)
+
+        btn_web_login = QtWidgets.QPushButton(self._t("网页登录桌面", "Sign in via web"))
+        btn_web_login.setStyleSheet(_ghost_ss)
+        btn_web_login.setToolTip(
+            self._t(
+                "打开营销站登录：登录成功后会自动唤回桌面并免码登录；若浏览器拦住跳转，请在网页上点「回到桌面并登录」。",
+                "Open the marketing site and sign in: you'll be returned to the desktop automatically, no code needed. "
+                "If the browser blocks the jump, click \"Return to desktop and sign in\" on the page.",
+            )
+        )
+
+        def on_web_login() -> None:
+            try:
+                _sync_base_from_ui()
+                web_base = os.environ.get("UAVRC_WEB_BASE", "https://app.uavrc.uosun.cn").rstrip("/")
+                # 营销站是全量预渲染的 /zh/<slug>/ 与 /en/<slug>/，缺语言前缀会被 nginx 判 404。
+                lang = "zh" if self._lang_zh() else "en"
+                backend = urllib.parse.quote(self._backend_base_url or BACKEND_DEFAULT_BASE, safe="")
+                target = f"{web_base}/{lang}/gift/?web_login=1&backend={backend}"
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl(target))
+                _set_action_hint(
+                    "已打开网页登录窗口；登录成功会自动回到桌面。若浏览器拦住跳转，请在网页上点「回到桌面并登录」。",
+                    "Opened the web sign-in page. You'll be returned here after signing in; "
+                    "if the browser blocks the jump, click \"Return to desktop and sign in\" on the page.",
+                )
+            except Exception as e:
+                _set_action_hint(
+                    f"打开网页登录失败：{e}",
+                    f"Open web sign-in failed: {e}",
+                    is_error=True,
+                )
+
+        btn_web_login.clicked.connect(on_web_login)
+        login_btns.addWidget(btn_web_login)
         adv = QtWidgets.QToolButton()
         adv.setText(self._t("高级：后端地址", "Advanced: backend URL"))
         adv.setCheckable(True)
@@ -9773,8 +16115,65 @@ class MainWindow(QtWidgets.QMainWindow):
         acc_btns.addWidget(btn_change_card)
         acc_btns.addWidget(btn_logout_acc)
         acc_btns.addStretch(1)
+
+        # ---- 个人资料：头像 + 昵称（账号级，好友与聊天里同步可见）----
+        profile_card = QtWidgets.QFrame()
+        profile_card.setObjectName("authSummaryCard")
+        profile_card.setStyleSheet(_card_ss)
+        prof_lay = QtWidgets.QVBoxLayout(profile_card)
+        prof_lay.setContentsMargins(14, 12, 14, 12)
+        prof_lay.setSpacing(8)
+        lb_prof_title = self._reg_text(
+            QtWidgets.QLabel(""), "个人资料", "Profile"
+        )
+        lb_prof_title.setStyleSheet("font-weight:700; color:#111827;")
+        prof_lay.addWidget(lb_prof_title)
+
+        prof_row = QtWidgets.QHBoxLayout()
+        prof_row.setSpacing(12)
+        lb_avatar_preview = QtWidgets.QLabel("")
+        lb_avatar_preview.setFixedSize(64, 64)
+        lb_avatar_preview.setStyleSheet(
+            "QLabel { background:#E0E7FF; color:#1D4ED8; border-radius:32px; "
+            "font-size:22px; font-weight:700; }"
+        )
+        lb_avatar_preview.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        prof_row.addWidget(lb_avatar_preview, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+
+        prof_fields = QtWidgets.QVBoxLayout()
+        prof_fields.setSpacing(6)
+        nick_row = QtWidgets.QHBoxLayout()
+        nick_row.setSpacing(8)
+        le_nick = QtWidgets.QLineEdit()
+        le_nick.setMaxLength(40)
+        le_nick.setStyleSheet(_input_ss)
+        le_nick.setPlaceholderText(self._t("昵称", "Nickname"))
+        le_nick.setText(self._auth_user_name or "")
+        btn_save_nick = self._reg_text(QtWidgets.QPushButton(""), "保存", "Save")
+        btn_save_nick.setStyleSheet(_ghost_ss)
+        nick_row.addWidget(le_nick, 1)
+        nick_row.addWidget(btn_save_nick, 0)
+        prof_fields.addLayout(nick_row)
+
+        ava_row = QtWidgets.QHBoxLayout()
+        ava_row.setSpacing(8)
+        btn_pick_avatar = self._reg_text(QtWidgets.QPushButton(""), "更换头像", "Change avatar")
+        btn_pick_avatar.setStyleSheet(_ghost_ss)
+        lb_avatar_hint = self._reg_text(
+            QtWidgets.QLabel(""),
+            "支持 PNG / JPG / WEBP，最大 512KB",
+            "PNG / JPG / WEBP, up to 512KB",
+        )
+        lb_avatar_hint.setStyleSheet("color:#6B7280;")
+        ava_row.addWidget(btn_pick_avatar, 0)
+        ava_row.addWidget(lb_avatar_hint, 1)
+        prof_fields.addLayout(ava_row)
+        prof_row.addLayout(prof_fields, 1)
+        prof_lay.addLayout(prof_row)
+
         acc_lay.addWidget(lb_acc_title)
         acc_lay.addWidget(summary)
+        acc_lay.addWidget(profile_card)
         acc_lay.addLayout(acc_btns)
         acc_lay.addStretch(1)
 
@@ -9923,6 +16322,11 @@ class MainWindow(QtWidgets.QMainWindow):
             color = "#DC2626" if is_error else "#16A34A"
             lb_action.setText(f"<span style='color:{color}'>{self._t(msg_zh, msg_en)}</span>")
 
+        # 挂到实例上，网页登录回调（_set_hint_if_any）才能把提示写进对话框；
+        # 对话框关闭后清掉，避免继续往已销毁的标签写。
+        self._set_action_hint = _set_action_hint
+        dlg.finished.connect(lambda _r: setattr(self, "_set_action_hint", None))
+
         def _sync_base_from_ui():
             self._backend_base_url = le_base.text().strip() or BACKEND_DEFAULT_BASE
             self._save_ui_preferences()
@@ -9988,6 +16392,125 @@ class MainWindow(QtWidgets.QMainWindow):
                 lb_sum_gift.setText("")
             feats = ", ".join(self._license_features) if self._license_features else "—"
             lb_sum_feats.setText(self._t(f"功能：{feats}", f"Features: {feats}"))
+            _refresh_profile_card()
+
+        def _avatar_preview_fallback() -> None:
+            seed = (self._auth_user_name or self._auth_login_email or "?").strip()
+            lb_avatar_preview.setPixmap(QtGui.QPixmap())
+            lb_avatar_preview.setText((seed[:1] or "?").upper())
+
+        def _avatar_preview_image(img) -> None:
+            side = lb_avatar_preview.width() or 64
+            pm = QtGui.QPixmap(side, side)
+            pm.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(pm)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            path = QtGui.QPainterPath()
+            path.addEllipse(0, 0, side, side)
+            painter.setClipPath(path)
+            scaled = QtGui.QPixmap.fromImage(img).scaled(
+                side,
+                side,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawPixmap((side - scaled.width()) // 2, (side - scaled.height()) // 2, scaled)
+            painter.end()
+            lb_avatar_preview.setText("")
+            lb_avatar_preview.setPixmap(pm)
+
+        def _refresh_profile_card() -> None:
+            if le_nick.text() != (self._auth_user_name or ""):
+                le_nick.setText(self._auth_user_name or "")
+            img = self._avatar_image_for_url(self._auth_avatar_url)
+            if img is not None:
+                _avatar_preview_image(img)
+            else:
+                _avatar_preview_fallback()
+                if self._auth_avatar_url:
+                    self._request_avatar(self._auth_avatar_url, lambda i: _avatar_preview_image(i))
+
+        def on_save_nickname():
+            name = le_nick.text().strip()
+            if not name:
+                _set_action_hint("昵称不能为空。", "Nickname cannot be empty.", is_error=True)
+                return
+            btn_save_nick.setEnabled(False)
+
+            def work():
+                return self._api_request(
+                    "PATCH", "/me/profile", {"display_name": name}, self._auth_access_token, timeout=15
+                )
+
+            def done(res, err, _th):
+                btn_save_nick.setEnabled(True)
+                if err or not res or res.get("error"):
+                    _set_action_hint(f"保存失败：{err}", f"Save failed: {err}", is_error=True)
+                    return
+                prof = (res.get("data") or {}).get("profile") or {}
+                if prof.get("display_name"):
+                    self._auth_user_name = str(prof["display_name"])
+                if "avatar_url" in prof:
+                    self._auth_avatar_url = str(prof.get("avatar_url") or "")
+                self._save_auth_state()
+                self._refresh_auth_account_button()
+                _set_action_hint("昵称已更新。", "Nickname updated.")
+                _refresh_account_summary()
+
+            self._run_in_thread(work, done)
+
+        def on_pick_avatar():
+            path, _flt = QtWidgets.QFileDialog.getOpenFileName(
+                dlg,
+                self._t("选择头像图片", "Choose avatar image"),
+                "",
+                "Images (*.png *.jpg *.jpeg *.webp)",
+            )
+            if not path:
+                return
+            try:
+                with open(path, "rb") as f:
+                    blob = f.read()
+            except OSError as e:
+                _set_action_hint(f"读取失败：{e}", f"Read failed: {e}", is_error=True)
+                return
+            if len(blob) > 512 * 1024:
+                _set_action_hint("头像不能超过 512KB。", "Avatar must be under 512KB.", is_error=True)
+                return
+            local_img = QtGui.QImage(path)
+            if not local_img.isNull():
+                _avatar_preview_image(local_img)
+            btn_pick_avatar.setEnabled(False)
+
+            def work():
+                url = f"{self._api_base()}/me/avatar"
+                req = urllib.request.Request(
+                    url,
+                    data=blob,
+                    headers={
+                        "Authorization": f"Bearer {self._auth_access_token}",
+                        "Content-Type": "application/octet-stream",
+                    },
+                    method="POST",
+                )
+                with urlopen_verified(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8", "ignore") or "{}")
+
+            def done(res, err, _th):
+                btn_pick_avatar.setEnabled(True)
+                if err or not res or res.get("error"):
+                    _set_action_hint(f"上传失败：{err}", f"Upload failed: {err}", is_error=True)
+                    _refresh_profile_card()
+                    return
+                prof = (res.get("data") or {}).get("profile") or {}
+                if "avatar_url" in prof:
+                    self._auth_avatar_url = str(prof.get("avatar_url") or "")
+                self._save_auth_state()
+                self._refresh_auth_account_button()
+                _set_action_hint("头像已更新。", "Avatar updated.")
+                _refresh_profile_card()
+
+            self._run_in_thread(work, done)
 
         def _selected_plan_id() -> str:
             for pid, b in plan_btn_map.items():
@@ -10690,6 +17213,8 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_card_file.clicked.connect(on_activate_card_file)
         btn_logout_act.clicked.connect(on_logout)
         btn_logout_acc.clicked.connect(on_logout)
+        btn_save_nick.clicked.connect(on_save_nickname)
+        btn_pick_avatar.clicked.connect(on_pick_avatar)
         btn_change_card.clicked.connect(on_change_card)
         btn_go_renew_act.clicked.connect(on_go_renew)
         btn_renew.clicked.connect(on_go_renew)
@@ -10760,10 +17285,26 @@ class MainWindow(QtWidgets.QMainWindow):
         if sb is not None:
             sb.setValue(sb.maximum())
 
+    def on_clear_log(self) -> None:
+        """Empty the operation log (prototype「清空」). The task queue is never wiped."""
+        if self.log is None:
+            return
+        self.log.clear()
+        self.append_log(self._t("日志已清空。", "Log cleared."))
+
+    def _sync_footer_tab_actions(self, *_args) -> None:
+        """Show the log-clear icon only on the log tab (the queue keeps its history)."""
+        btn = getattr(self, "btn_log_clear", None)
+        tabs = getattr(self, "footer_tabs", None)
+        if btn is None or tabs is None:
+            return
+        btn.setVisible(tabs.currentIndex() == 0)
+
     def _reset_progress(self):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress_label.setText(self._t("进度: 0%  速度: 0 KB/s  预计剩余: --  阶段: -", "Progress: 0%  Speed: 0 KB/s  ETA: --  Stage: -"))
+        self._set_meter_fields(progress="0%", speed="0 KB/s", eta="--", stage="-")
+        self._reset_metric_tiles()
         self._set_status("running")
         self._progress_total = 0
         self._auto_bench_speeds = {}
@@ -10785,27 +17326,43 @@ class MainWindow(QtWidgets.QMainWindow):
         h, m = divmod(m, 60)
         return self._t(f"{h} 时 {m} 分", f"{h}h {m}m")
 
+    def _set_meter_fields(self, **fields) -> None:
+        """Push structured values into every meter copy (primary + page mirrors).
+
+        Each meter owns its own ``MeterSummary``; writing through the primary copies
+        broadcasts by role, so a value can never land in the wrong cell (the abort
+        button used to receive the progress sentence this way).
+        """
+        summary = getattr(self, "_primary_meter", None)
+        if summary is not None:
+            summary.summary.setFields(**fields)
+        for attr in ("mem_meter", "part_meter", "img_part_meter"):
+            meter = getattr(self, attr, None)
+            if meter is None:
+                continue
+            try:
+                meter.summary.setFields(**fields)
+            except Exception:
+                pass
+
     def _set_task_stage(self, zh: str, en: str, *, log: bool = False) -> None:
-        """Update footer stage text during prepare / bench (before determinate PROGRESS)."""
+        """Update the task meter's stage cell during prepare / bench / verify."""
         stage = self._t(zh, en)
         self._task_stage_key = stage
+        tk = self._current_task()
+        if tk is not None:
+            tk.stage = stage
+            self._refresh_task_queue_ui()
         if not getattr(self, "_progress_determinate", True):
-            self.progress_label.setText(
-                self._t(
-                    f"进度: 准备中…  速度: --  预计剩余: --  阶段: {stage}",
-                    f"Progress: preparing…  Speed: --  ETA: --  Stage: {stage}",
-                )
+            # Indeterminate: no percentage yet, so the cell says so instead of 0%.
+            self._set_meter_fields(
+                progress=self._t("准备中…", "preparing…"),
+                speed="--",
+                eta="--",
+                stage=stage,
             )
         else:
-            # Keep percent line if already transferring; only refresh stage token when possible
-            cur = self.progress_label.text()
-            if "阶段:" in cur or "Stage:" in cur:
-                cur2 = re.sub(r"(阶段|Stage):\s*.*$", rf"\1: {stage}", cur)
-                self.progress_label.setText(cur2)
-            else:
-                self.progress_label.setText(
-                    self._t(f"阶段: {stage}", f"Stage: {stage}")
-                )
+            self._set_meter_fields(stage=stage)
         if log:
             self.append_log(self._t(f"阶段：{stage}", f"Stage: {stage}"))
         QtWidgets.QApplication.processEvents()
@@ -10907,18 +17464,46 @@ class MainWindow(QtWidgets.QMainWindow):
                 "write": self._t("写入", "write"),
                 "backup": self._t("备份", "backup"),
                 "restore": self._t("恢复", "restore"),
+                "erase": self._t("擦除", "erase"),
             }
             kind_label = kind_map.get(kind, kind)
             self.progress.setValue(max(0, min(100, int(round(pct)))))
-            self.progress_label.setText(
-                self._t(
-                    f"进度: {pct:.2f}%  速度: {self._fmt_speed(speed)}  预计剩余: {self._fmt_eta(eta_sec)}  阶段: {kind_label}",
-                    f"Progress: {pct:.2f}%  Speed: {self._fmt_speed(speed)}  ETA: {self._fmt_eta(eta_sec)}  Stage: {kind_label}",
-                )
+            self._set_meter_fields(
+                progress=f"{pct:.1f}%",
+                speed=self._fmt_speed(speed),
+                eta=self._fmt_eta(eta_sec),
+                stage=kind_label,
             )
+            self._update_metric_tiles(progress=pct, eta_sec=eta_sec, processed=done, total=total)
+            self._update_running_task_progress(pct, speed, eta_sec)
             QtWidgets.QApplication.processEvents()
         except Exception:
             return
+
+    def _update_metric_tiles(
+        self,
+        *,
+        progress: Optional[float] = None,
+        eta_sec: Optional[float] = None,
+        processed: int = 0,
+        total: int = 0,
+    ) -> None:
+        """Mirror the running task's numbers into the metric tiles (if built)."""
+        labels = getattr(self, "mem_metric_labels", None)
+        if not labels:
+            return
+        if progress is not None:
+            elapsed = max(0.0, float(getattr(self, "_last_task_elapsed_sec", 0.0) or 0.0))
+            labels["elapsed"].setText(self._fmt_duration(elapsed) if elapsed else "--")
+            labels["remaining"].setText(self._fmt_eta(eta_sec) if eta_sec is not None else "--")
+        if total > 0:
+            labels["processed"].setText(f"{fmt_size(int(processed))} / {fmt_size(int(total))}")
+        elif processed > 0:
+            labels["processed"].setText(fmt_size(int(processed)))
+
+    def _reset_metric_tiles(self) -> None:
+        for lb in (getattr(self, "mem_metric_labels", None) or {}).values():
+            lb.setText("--")
 
     def _update_auto_bench_from_line(self, line: str):
         # AUTO_BENCH chunk_size=... probe=... read=... elapsed_s=... speed_Bps=...
@@ -11194,6 +17779,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 title_row = QtWidgets.QHBoxLayout()
                 title_row.setContentsMargins(0, 0, 0, 0)
                 title_row.setSpacing(8)
+                # 选中框：一眼看出当前目标是哪一个（自动选中的也走这里）。
+                mark = QtWidgets.QLabel("✓" if i == cur else "")
+                mark.setObjectName("diskCardCheck")
+                mark.setProperty("checked", i == cur)
+                mark.setFixedSize(18, 18)
+                mark.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                title_row.addWidget(mark, 0, QtCore.Qt.AlignTop)
                 if d.is_branded_reader():
                     ic_lbl = QtWidgets.QLabel()
                     ic_lbl.setObjectName("diskCardChannelIcon")
@@ -11219,6 +17811,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 sub.setWordWrap(True)
                 card_lay.addLayout(title_row)
                 card_lay.addWidget(sub)
+                # GPT 自检结果：直接标在卡片上，说明这个盘能不能当烧录目标。
+                probe = self._gpt_probe_by_disk.get(int(d.number))
+                if probe is not None:
+                    if probe.is_usable:
+                        n = int(probe.partition_count)
+                        gpt_text = self._t(
+                            f"已检测到 GPT 分区表 · {n} 个分区",
+                            f"GPT partition table · {n} partition(s)",
+                        )
+                        gpt_tone = "ok"
+                    else:
+                        gpt_text = self._t("未检测到 GPT 分区表", "No GPT partition table")
+                        gpt_tone = "warn"
+                    gpt_lbl = QtWidgets.QLabel(gpt_text)
+                    gpt_lbl.setObjectName("diskCardGpt")
+                    gpt_lbl.setProperty("tone", gpt_tone)
+                    gpt_lbl.setWordWrap(True)
+                    if probe.reason:
+                        gpt_lbl.setToolTip(str(probe.reason))
+                    card_lay.addWidget(gpt_lbl)
                 if d.is_branded_reader():
                     kind = _reader_badge_kind(d)
                     if d.is_emmc_isp_plus():
@@ -11247,6 +17859,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         self._close_disk_picker_popup()
                         self.on_disk_changed()
                         self._sync_disk_picker_button()
+                        self._refresh_gpt_probe_hint()
 
                     return _pick
 
@@ -11820,6 +18433,11 @@ class MainWindow(QtWidgets.QMainWindow):
         return True
 
     def selected_partition_name(self) -> Optional[str]:
+        # Checked row wins (single mode uses the radio column); fall back to the
+        # table selection so older click-a-row habits keep working.
+        checked = self.checked_partition_names()
+        if checked:
+            return checked[0]
         rows = self.table.selectionModel().selectedRows()
         if not rows:
             return None
@@ -11848,6 +18466,116 @@ class MainWindow(QtWidgets.QMainWindow):
                     out.append(name_item.text())
         return out
 
+    def checked_image_partition_names(self) -> List[str]:
+        out: List[str] = []
+        for r in range(self.image_table.rowCount()):
+            ck = self.image_table.item(r, self.COL_CHECK)
+            if ck and ck.checkState() == QtCore.Qt.Checked:
+                name_item = self.image_table.item(r, self.COL_NAME)
+                if name_item and name_item.text():
+                    out.append(name_item.text())
+        return out
+
+    def _refresh_partition_selection_count(self) -> None:
+        lb = getattr(self, "lb_part_sel_count", None)
+        if lb is not None:
+            n = len(self.checked_partition_names())
+            total = self.table.rowCount()
+            lb.setText(self._t(f"已选 {n} / 共 {total}", f"{n} / {total} selected"))
+        if hasattr(self, "part_map"):
+            self.part_map.set_selected(self.checked_partition_names())
+        self._refresh_action_buttons_by_state()
+
+    def _refresh_image_partition_selection_count(self) -> None:
+        lb = getattr(self, "lb_img_part_sel_count", None)
+        if lb is not None:
+            n = len(self.checked_image_partition_names())
+            total = self.image_table.rowCount()
+            lb.setText(self._t(f"已选 {n} / 共 {total}", f"{n} / {total} selected"))
+        if hasattr(self, "img_part_map"):
+            self.img_part_map.set_selected(self.checked_image_partition_names())
+
+    def _on_part_map_toggled(self, table: QtWidgets.QTableWidget, name: str) -> None:
+        """A strip segment was clicked: flip the same check state the table holds."""
+        col_check = self.COL_CHECK
+        for r in range(table.rowCount()):
+            it_name = table.item(r, self.COL_NAME)
+            if it_name is None or str(it_name.text()) != name:
+                continue
+            it_ck = table.item(r, col_check)
+            if it_ck is None:
+                return
+            cur = int(getattr(it_ck.checkState(), "value", it_ck.checkState()) or 0)
+            it_ck.setCheckState(QtCore.Qt.CheckState.Unchecked if cur == 2 else QtCore.Qt.CheckState.Checked)
+            if table is self.table:
+                self._refresh_partition_selection_count()
+            else:
+                self._refresh_image_partition_selection_count()
+            return
+
+    def _sync_part_map_partitions(self, table: QtWidgets.QTableWidget, parts: List[Dict[str, Any]]) -> None:
+        """Feed the strip from a parsed partition list (one entry per table row)."""
+        bar = self.part_map if table is self.table else getattr(self, "img_part_map", None)
+        if bar is None:
+            return
+        rows: List[Dict[str, Any]] = []
+        for p in parts or []:
+            rows.append(
+                {
+                    "name": str(p.get("name") or ""),
+                    "size_bytes": int(p.get("size_bytes") or 0),
+                    "first_lba": int(p.get("first_lba") or 0),
+                }
+            )
+        bar.set_partitions(rows)
+        if table is self.table:
+            bar.set_selected(self.checked_partition_names())
+        else:
+            bar.set_selected(self.checked_image_partition_names())
+
+    @staticmethod
+    def _is_protected_erase_partition(name: str) -> bool:
+        return (name or "").strip().lower() == "gpt"
+
+    @staticmethod
+    def _same_abs_path(a: str, b: str) -> bool:
+        if not a or not b:
+            return False
+        try:
+            return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+        except Exception:
+            return False
+
+    def _partition_file_path(self, name: str) -> str:
+        r = self._row_by_partition_name(name)
+        if r < 0:
+            return ""
+        it = self.table.item(r, self.COL_FILE_PATH)
+        return (it.text().strip() if it else "")
+
+    def _partition_write_paths(self) -> List[str]:
+        out: List[str] = []
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, self.COL_FILE_PATH)
+            p = (it.text().strip() if it else "")
+            if p:
+                out.append(p)
+        return out
+
+    def _partition_backup_checked(self, name: str) -> bool:
+        r = self._row_by_partition_name(name)
+        if r < 0:
+            return False
+        ck = self.table.item(r, self.COL_BACKUP)
+        return bool(ck and ck.checkState() == QtCore.Qt.Checked)
+
+    def _set_all_partition_backup(self, checked: bool) -> None:
+        state = QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked
+        for r in range(self.table.rowCount()):
+            ck = self.table.item(r, self.COL_BACKUP)
+            if ck:
+                ck.setCheckState(state)
+
     def _row_by_partition_name(self, name: str) -> int:
         for r in range(self.table.rowCount()):
             it = self.table.item(r, self.COL_NAME)
@@ -11873,11 +18601,45 @@ class MainWindow(QtWidgets.QMainWindow):
             self.table.setItem(r, self.COL_FILE_PATH, it)
 
     @QtCore.Slot()
+    def _check_radio_row(self, row: int) -> None:
+        """Single-mode selection: exactly one partition checked at a time."""
+        for r in range(self.table.rowCount()):
+            ck = self.table.item(r, self.COL_CHECK)
+            if ck:
+                ck.setCheckState(QtCore.Qt.Checked if r == row else QtCore.Qt.Unchecked)
+        self.table.selectRow(row)
+        self._refresh_partition_selection_count()
+
+    @staticmethod
+    def _collapse_to_single_checked_row(table: QtWidgets.QTableWidget) -> None:
+        """Keep at most one checked row (first checked, else first row).
+
+        Called when leaving batch mode: several rows may be checked there, but a
+        radio column can only represent one.
+        """
+        if table.rowCount() <= 0:
+            return
+        keep = -1
+        for r in range(table.rowCount()):
+            ck = table.item(r, 0)
+            if ck is not None and ck.checkState() == QtCore.Qt.CheckState.Checked:
+                keep = r
+                break
+        if keep < 0:
+            return
+        for r in range(table.rowCount()):
+            ck = table.item(r, 0)
+            if ck is not None:
+                ck.setCheckState(QtCore.Qt.Checked if r == keep else QtCore.Qt.Unchecked)
+        table.selectRow(keep)
+
+    @QtCore.Slot()
     def on_check_all_partitions(self):
         for r in range(self.table.rowCount()):
             ck = self.table.item(r, self.COL_CHECK)
             if ck:
                 ck.setCheckState(QtCore.Qt.Checked)
+        self._refresh_partition_selection_count()
 
     @QtCore.Slot()
     def on_check_invert_partitions(self):
@@ -11885,6 +18647,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ck = self.table.item(r, self.COL_CHECK)
             if ck:
                 ck.setCheckState(QtCore.Qt.Unchecked if ck.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
+        self._refresh_partition_selection_count()
 
     @QtCore.Slot()
     def on_check_clear_partitions(self):
@@ -11892,6 +18655,15 @@ class MainWindow(QtWidgets.QMainWindow):
             ck = self.table.item(r, self.COL_CHECK)
             if ck:
                 ck.setCheckState(QtCore.Qt.Unchecked)
+        self._refresh_partition_selection_count()
+
+    @QtCore.Slot()
+    def on_backup_all_partitions(self):
+        self._set_all_partition_backup(True)
+
+    @QtCore.Slot()
+    def on_backup_none_partitions(self):
+        self._set_all_partition_backup(False)
 
     @QtCore.Slot()
     def _set_operation_mode(self, is_batch: bool):
@@ -11910,8 +18682,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(int, int)
     def on_partition_table_cell_clicked(self, row: int, col: int):
+        # COL_CHECK is handled by _PartCheckDelegate.editorEvent (single source of
+        # truth for toggling); doing it here as well cancelled itself out.
         if col == self.COL_CHECK:
-            ck = self.table.item(row, self.COL_CHECK)
+            if not self._batch_ops_mode:
+                self.table.selectRow(row)
+                self._check_radio_row(row)
+            return
+        # Single mode: clicking anywhere on a row picks it, so the radio indicator
+        # always matches what the single-partition actions will operate on.
+        if not self._batch_ops_mode:
+            self._check_radio_row(row)
+        if col == self.COL_BACKUP:
+            ck = self.table.item(row, self.COL_BACKUP)
             if ck:
                 ck.setCheckState(
                     QtCore.Qt.Unchecked if ck.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked
@@ -11939,6 +18722,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._gpt_detect_count = 0
         self._gpt_detect_error = ""
         self._refresh_gpt_detect_status_label()
+        if hasattr(self, "part_map"):
+            self.part_map.set_partitions([])
+            self.part_map.set_selected(set())
 
     def _refresh_gpt_detect_status_label(self) -> None:
         if not hasattr(self, "lb_gpt_detect_status"):
@@ -12022,6 +18808,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 n = len(parts)
                 self._gpt_detect_ok = n > 0
                 self._gpt_detect_count = n
+                # Cache the result: other pages (hex viewer, action gating) read
+                # self._gpt, and detection is the only automatic GPT read on disk change.
+                if n > 0:
+                    self._gpt = res
                 self._gpt_detect_error = "" if n > 0 else self._t("磁盘上没有可用的 GPT 分区项。", "No usable GPT partition entries on this disk.")
                 if not auto:
                     if n > 0:
@@ -12031,6 +18821,14 @@ class MainWindow(QtWidgets.QMainWindow):
             if hasattr(self, "btn_detect_gpt"):
                 self.btn_detect_gpt.setEnabled(self.current_disk() is not None)
             self._refresh_gpt_detect_status_label()
+            self._refresh_action_buttons_by_state()
+            hex_page = getattr(self, "hex_page", None)
+            if hex_page is not None and hex_page.isVisible():
+                try:
+                    hex_page.refresh_targets()
+                    hex_page.reload_sector()
+                except Exception:
+                    traceback.print_exc()
 
         self._run_in_thread(_work, _done)
 
@@ -12050,7 +18848,12 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return
         disks = res if isinstance(res, list) else []
+        self._filter_disconnected_disks(disks)
         self._disks = disks
+        try:
+            self._partition_counts = _partition_counts()
+        except Exception:
+            self._partition_counts = {}
         self._suppress_disk_changed = True
         try:
             self.combo_disk.clear()
@@ -12068,6 +18871,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reset_gpt_detect_status()
         self._refresh_mem_defaults()
         self._sync_disk_picker_button()
+        # 扫描（含启动时首次扫描）也要做 GPT 自检：不是每次插入都走热插拔路径，
+        # 开机时设备已在位、或用户手动点「扫描」，都必须能自动选中。
+        self._probe_inserted_disks_gpt(self._disks)
         self.append_log(
             self._t(f"扫描完成：{len(self._disks)} 个磁盘。", f"Scan completed: {len(self._disks)} disk(s).")
         )
@@ -12099,6 +18905,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_device_connection_from_list()
         self._refresh_device_info_panel()
         self._refresh_action_buttons_by_state()
+        self._on_device_presence_changed()
+        self._update_hide_letters_status()
         self._start_gpt_detect(auto=True)
         if self._disks:
             self.lb_scan_status.setText(
@@ -12186,6 +18994,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reset_gpt_detect_status()
         self._refresh_mem_defaults()
         self._sync_disk_picker_button()
+        self._refresh_gpt_probe_hint()
         self._probe_device_connection_async()
         self._refresh_device_info_panel()
         self._refresh_action_buttons_by_state()
@@ -12207,8 +19016,12 @@ class MainWindow(QtWidgets.QMainWindow):
             "memdisk": 3,
             "apps": 4,
             "graph": 5,
+            "messages": 6,
         }
-        if key in idx_map:
+        # Pages appended after the fixed 0-6 block (hex) are resolved by widget:
+        # the friends page is built lazily, so a hardcoded index would be wrong.
+        widget_map = {"hex": getattr(self, "hex_page", None)}
+        if key in idx_map or key in widget_map:
             try:
                 if key == "apps":
                     # Prefer prewarmed page; only build on-demand if user clicks very early.
@@ -12229,8 +19042,22 @@ class MainWindow(QtWidgets.QMainWindow):
                     target = self._file_graph_page or self._file_graph_placeholder
                     if target is not None:
                         self.stack.setCurrentWidget(target)
+                elif key == "messages":
+                    # 同步构建好友页, 切到 index 6
+                    if self._friends_page is None:
+                        self._ensure_friends_page(activate=False)
+                    target = self._friends_page
+                    if target is not None:
+                        self.stack.setCurrentWidget(target)
+                    else:
+                        # 兜底: 切到 index 6, 避免白屏
+                        self.stack.setCurrentIndex(6)
                 else:
-                    self.stack.setCurrentIndex(idx_map[key])
+                    target = widget_map.get(key)
+                    if target is not None:
+                        self.stack.setCurrentWidget(target)
+                    elif key in idx_map:
+                        self.stack.setCurrentIndex(idx_map[key])
             except Exception as e:
                 traceback.print_exc()
                 self.append_log(self._t(f"打开页面失败：{e}", f"Failed to open page: {e}"))
@@ -12241,24 +19068,51 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
             if key == "device":
                 self._refresh_device_info_panel()
+            elif key == "hex" and hasattr(self, "hex_page"):
+                self.hex_page.refresh_targets()
+                self.hex_page.reload_sector()
             elif key == "graph" and self._file_graph_page is not None:
                 try:
                     self._file_graph_page.reload_graph()
                 except Exception:
                     pass
         else:
-            # Fallback by row order matching _MAIN_NAV_KEYS
-            self.stack.setCurrentIndex(row if 0 <= row < self.stack.count() else 0)
+            # Fallback: resolve by nav key rather than row order, because the stack
+            # order is not the nav order (hex is appended after the fixed block).
+            key_row = self._selected_nav_key()
+            fb_widget = widget_map.get(key_row)
+            if fb_widget is not None:
+                self.stack.setCurrentWidget(fb_widget)
+            elif key_row in idx_map:
+                self.stack.setCurrentIndex(idx_map[key_row])
+            else:
+                self.stack.setCurrentIndex(row if 0 <= row < self.stack.count() else 0)
 
     @QtCore.Slot(int)
     def _on_stack_page_changed(self, idx: int) -> None:
-        """应用管理 / 文件图谱页不显示进度条、中止任务与日志区。"""
-        hide_footer = idx in (4, 5)
+        """应用管理 / 文件图谱页不显示进度条、中止任务与日志区。
+
+        Resolve the page by widget identity rather than a hardcoded index: pages are
+        inserted/replaced by ``_swap_stack_page``, so index 4/5 silently drifts.
+        """
+        page = self.stack.widget(idx) if 0 <= idx < self.stack.count() else None
+        web_pages = {
+            getattr(self, "_apps_panel_placeholder", None),
+            getattr(self, "_apps_panel", None),
+            getattr(self, "_file_graph_placeholder", None),
+            getattr(self, "_file_graph_page", None),
+        }
+        hide_footer = page is not None and page in web_pages
         self._task_footer.setVisible(not hide_footer)
         if hasattr(self, "_right_splitter") and self._right_splitter.count() >= 2:
             self._right_splitter.handle(1).setEnabled(not hide_footer)
+        # Each page keeps its own footer height: the hex page collapses the log to its
+        # floor so the byte grid gets the rows, other pages keep the height the
+        # operator dragged to.
+        if not hide_footer:
+            self._apply_footer_for_page(page)
 
-    _MAIN_NAV_KEYS = ("device", "partition", "image", "memdisk", "apps", "graph")
+    _MAIN_NAV_KEYS = ("device", "partition", "image", "memdisk", "hex", "apps", "graph", "messages")
 
     def _nav_label_for_key(self, key: str) -> str:
         labels = {
@@ -12266,13 +19120,21 @@ class MainWindow(QtWidgets.QMainWindow):
             "partition": self._t("分区操作", "Partition Ops"),
             "image": self._t("镜像提取", "Image Extract"),
             "memdisk": self._t("全盘读写", "Full Disk I/O"),
+            "hex": self._t("十六进制", "Hex Viewer"),
             "apps": self._t("应用管理", "App Management"),
             "graph": self._t("文件图谱", "File Graph"),
+            "messages": self._t("好友", "Friends"),
         }
         return labels.get(key, key)
 
     def _nav_icon_for_key(self, key: str, selected: bool = False) -> QtGui.QIcon:
-        return _main_nav_monochrome_icon(key, self.nav.iconSize().width(), selected=selected)
+        # Icons stay identical whether or not the row is selected: selection is
+        # communicated by the card background and bold label, not by the glyph.
+        del selected
+        # 导航键 `messages` 现在表示「好友」页；其字形必须是双人图标，
+        # 不能与顶栏铃铛（消息中心抽屉）共用铃铛，否则两处入口看起来是同一个功能。
+        glyph = "friends" if key == "messages" else key
+        return _main_nav_monochrome_icon(glyph, self.nav.iconSize().width(), selected=False)
 
     def _selected_nav_key(self) -> Optional[str]:
         row = self.nav.currentRow()
@@ -12301,7 +19163,10 @@ class MainWindow(QtWidgets.QMainWindow):
             selected = bool(cur_key and cur_key == key)
             it.setIcon(self._nav_icon_for_key(key, selected=selected))
             label = self._nav_label_for_key(key)
-            help_tip = tip_text(f"nav_{key}", lang_zh=self._lang_zh()) or label
+            # 导航键 `messages` 的用户可见语义是「好友」，所以提示文案取 nav_friends；
+            # 直接按 key 取会落到 nav_messages 上（那是顶栏铃铛的旧键）。
+            tip_key = "nav_friends" if key == "messages" else f"nav_{key}"
+            help_tip = tip_text(tip_key, lang_zh=self._lang_zh()) or label
             if self._nav_collapsed:
                 it.setText("")
                 it.setToolTip(help_tip)
@@ -12349,11 +19214,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if lay is None:
             return
         if self._nav_collapsed:
+            # Collapsed rail is icon-only: centre the toggle so it lines up with
+            # the nav icons below it.
             lay.setContentsMargins(0, 8, 0, 8)
             lay.setAlignment(self.btn_nav_toggle, QtCore.Qt.AlignmentFlag.AlignHCenter)
         else:
             lay.setContentsMargins(6, 8, 6, 8)
-            lay.setAlignment(self.btn_nav_toggle, QtCore.Qt.AlignmentFlag.AlignHCenter)
+            lay.setAlignment(self.btn_nav_toggle, QtCore.Qt.AlignmentFlag.AlignRight)
 
     def _sync_main_nav_frame_width(self, animate: bool = False) -> None:
         self._apply_nav_chrome_margins()
@@ -12410,17 +19277,397 @@ class MainWindow(QtWidgets.QMainWindow):
         self._rebuild_main_nav_items()
         self._sync_main_nav_frame_width(animate=True)
 
+    def _task_row_state_text(self, tk: "TaskItem") -> str:
+        """Result column: speed · stage while running, else the outcome.
+
+        Mirrors the prototype row (``LogPanel.tsx``): the live cell shows transfer
+        speed, the terminal cell shows 完成 / 失败 / 已停止. The stage token is
+        appended so a long verify phase does not look stuck at 100%; ETA stays in the
+        row tooltip so the column does not need to be wide enough for a full sentence.
+        """
+        if tk.status == "running":
+            parts = [self._fmt_speed(tk.speed_bps) if tk.speed_bps > 0 else "--"]
+            if tk.stage:
+                parts.append(tk.stage)
+            elif tk.eta_sec is not None:
+                parts.append(self._fmt_eta(tk.eta_sec))
+            return " · ".join(str(p) for p in parts)
+        txt = tk.status_label(self._t)
+        if tk.detail:
+            txt += f" ({tk.detail})"
+        return txt
+
+    # Fixed column widths: the progress bar is the only flexible cell, so every row's
+    # bar starts and ends at the same x (the prototype does the same with w-24/w-40/w-12).
+    # Kept small enough that the row still fits a 638px footer viewport without a
+    # horizontal scrollbar (1100x720 default window).
+    TASK_COL_KIND = 88
+    TASK_COL_TARGET = 132
+    TASK_COL_PCT = 40
+    TASK_COL_STATE = 190
+    TASK_BAR_MIN = 48
+
+    def _task_row_tooltip(self, tk: "TaskItem") -> str:
+        lines = [f"{tk.kind} · {tk.target}"]
+        if tk.status == "running":
+            lines.append(
+                self._t(
+                    f"进度 {tk.progress:.0f}% · {self._fmt_speed(tk.speed_bps)} · "
+                    f"剩余 {self._fmt_eta(tk.eta_sec)} · 阶段 {tk.stage or '-'}",
+                    f"Progress {tk.progress:.0f}% · {self._fmt_speed(tk.speed_bps)} · "
+                    f"ETA {self._fmt_eta(tk.eta_sec)} · Stage {tk.stage or '-'}",
+                )
+            )
+        else:
+            line = self._t(f"结果：{tk.status_label(self._t)}", f"Result: {tk.status_label(self._t)}")
+            if tk.detail:
+                line += f"（{tk.detail}）" if self._lang_zh() else f" ({tk.detail})"
+            lines.append(line)
+        return "\n".join(lines)
+
+    def _build_task_row(self, tk: "TaskItem") -> QtWidgets.QWidget:
+        """One prototype-style queue row: name · target · bar · % · result · stop."""
+        row = QtWidgets.QWidget()
+        row.setObjectName("taskRow")
+        row_lay = QtWidgets.QHBoxLayout(row)
+        row_lay.setContentsMargins(10, 5, 10, 5)
+        row_lay.setSpacing(10)
+
+        lb_kind = _ElidedLabel(tk.kind)
+        lb_kind.setObjectName("taskKind")
+        lb_kind.setFixedWidth(self.TASK_COL_KIND)
+        lb_target = _ElidedLabel(tk.target)
+        lb_target.setObjectName("taskTarget")
+        lb_target.setFixedWidth(self.TASK_COL_TARGET)
+        bar = QtWidgets.QProgressBar()
+        bar.setObjectName("taskBar")
+        bar.setRange(0, 100)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(6)
+        bar.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        lb_pct = QtWidgets.QLabel("")
+        lb_pct.setObjectName("taskPct")
+        lb_pct.setFixedWidth(self.TASK_COL_PCT)
+        lb_pct.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        # Result column: right-aligned + elided so a long「失败 (exit=3)」or a
+        # speed·ETA·stage line never widens the row.
+        lb_state = _ElidedLabel("", align_right=True)
+        lb_state.setObjectName("taskState")
+        lb_state.setFixedWidth(self.TASK_COL_STATE)
+        btn_stop = QtWidgets.QToolButton()
+        btn_stop.setObjectName("iconBtn")
+        btn_stop.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+        btn_stop.setIcon(task_stop_icon(size=12))
+        btn_stop.setIconSize(QtCore.QSize(12, 12))
+        btn_stop.setFixedSize(24, 24)
+        btn_stop.clicked.connect(lambda _=False, tid=tk.id: self.stop_task(tid))
+
+        row_lay.addWidget(lb_kind)
+        row_lay.addWidget(lb_target)
+        row_lay.addWidget(bar, 1)
+        row_lay.addWidget(lb_pct)
+        row_lay.addWidget(lb_state)
+        row_lay.addWidget(btn_stop)
+        row.setProperty("taskId", tk.id)
+        return row
+
+    def _sync_task_row(self, row: QtWidgets.QWidget, tk: "TaskItem") -> None:
+        """Write current numbers into an existing row (no widget churn per tick)."""
+        kids = row.property("taskKids")
+        if not isinstance(kids, dict):
+            return
+        pct = max(0.0, min(100.0, float(tk.progress)))
+        bar = kids.get("bar")
+        if bar is not None:
+            if bar.value() != int(pct):
+                bar.setValue(int(pct))
+            if bar.property("state") != tk.status:
+                # Chunk colour is per-status (green done / amber stopped / blue live),
+                # and QSS attribute selectors only re-evaluate on re-polish.
+                bar.setProperty("state", tk.status)
+                st = bar.style()
+                if st is not None:
+                    st.unpolish(bar)
+                    st.polish(bar)
+                bar.update()
+        lb_pct = kids.get("pct")
+        if lb_pct is not None:
+            txt = f"{pct:.0f}%"
+            if lb_pct.text() != txt:
+                lb_pct.setText(txt)
+        lb_state = kids.get("state")
+        if lb_state is not None:
+            state_txt = self._task_row_state_text(tk)
+            if lb_state.text() != state_txt:
+                lb_state.setText(state_txt)
+            if lb_state.property("state") != tk.status:
+                lb_state.setProperty("state", tk.status)
+                st = lb_state.style()
+                if st is not None:
+                    st.unpolish(lb_state)
+                    st.polish(lb_state)
+                lb_state.update()
+        btn_stop = kids.get("stop")
+        if btn_stop is not None:
+            btn_stop.setEnabled(tk.status in ("pending", "running"))
+            tip = self._t(
+                "停止该任务（排队中直接移除，运行中会先中止）",
+                "Stop this task (drops it if queued, aborts if running)",
+            )
+            if btn_stop.toolTip() != tip:
+                btn_stop.setToolTip(tip)
+        row.setToolTip(self._task_row_tooltip(tk))
+
+    def _refresh_task_queue_ui(self) -> None:
+        """Render the queue tab as prototype task rows (name / progress / result).
+
+        Rows are created once per task and then updated in place: this runs on every
+        PROGRESS line, and rebuilding a QWidget per tick made the list flicker and
+        dropped the scroll position.
+        """
+        lst = getattr(self, "task_queue_list", None)
+        if lst is None:
+            return
+        rows: Dict[int, QtWidgets.QWidget] = getattr(self, "_task_rows", None) or {}
+        self._task_rows = rows
+        running = 0
+        pending = 0
+        for tk in self._task_queue:
+            if tk.status == "running":
+                running += 1
+            elif tk.status == "pending":
+                pending += 1
+            row = rows.get(tk.id)
+            if row is None:
+                row = self._build_task_row(tk)
+                item = QtWidgets.QListWidgetItem()
+                item.setSizeHint(QtCore.QSize(0, 34))
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, tk.id)
+                lst.addItem(item)
+                lst.setItemWidget(item, row)
+                kids = {
+                    "bar": row.findChild(QtWidgets.QProgressBar, "taskBar"),
+                    "pct": row.findChild(QtWidgets.QLabel, "taskPct"),
+                    "state": row.findChild(QtWidgets.QLabel, "taskState"),
+                    "stop": row.findChild(QtWidgets.QToolButton, "iconBtn"),
+                    "kind": row.findChild(QtWidgets.QLabel, "taskKind"),
+                    "target": row.findChild(_ElidedLabel, "taskTarget"),
+                }
+                row.setProperty("taskKids", kids)
+                rows[tk.id] = row
+            else:
+                kids = row.property("taskKids") or {}
+                lb_kind = kids.get("kind")
+                if lb_kind is not None:
+                    lb_kind.setText(tk.kind)
+                lb_target = kids.get("target")
+                if lb_target is not None:
+                    lb_target.setText(tk.target)
+            self._sync_task_row(row, tk)
+        if hasattr(self, "footer_tabs"):
+            # Badge on the tab itself so the count is visible from the log tab too.
+            # Running count wins while work is live; otherwise show the history size,
+            # so a queue with finished tasks does not read as empty.
+            title = self._t("任务队列", "Tasks")
+            badge = running or len(self._task_queue)
+            self.footer_tabs.setTabText(1, f"{title} ({badge})" if badge else title)
+        self._sync_task_empty_state(lst)
+
+    def _sync_task_empty_state(self, lst: "QtWidgets.QListWidget") -> None:
+        """Show the placeholder only while the queue has no rows.
+
+        The list and the hint share one slot in the tab layout, so exactly one of
+        them is visible: an empty ``QListWidget`` still paints its frame, and the
+        earlier build left the tab looking blank-but-broken before the first task.
+        """
+        hint = getattr(self, "task_empty_hint", None)
+        if hint is None:
+            return
+        empty = lst.count() == 0
+        if hint.isVisible() != empty:
+            hint.setVisible(empty)
+        if lst.isVisible() != (not empty):
+            lst.setVisible(not empty)
+
+    def _init_task_queue(self) -> None:
+        self._task_queue: List[TaskItem] = []
+        # task id -> row widget, so a PROGRESS tick updates labels instead of
+        # rebuilding the list (rebuilds dropped scroll position and flickered).
+        self._task_rows: Dict[int, QtWidgets.QWidget] = {}
+        self._task_queue_seq = 0
+        self._queue_running = False
+        # Device writes must never continue after a failure, so this is the default.
+        self._queue_stop_on_error = True
+        self._queue_pump_pending = False
+
+    def enqueue_task(self, kind: str, target: str, runner) -> TaskItem:
+        """Append an operation to the queue and start it if the queue is idle."""
+        self._task_queue_seq += 1
+        item = TaskItem(id=self._task_queue_seq, kind=kind, target=target, runner=runner)
+        self._task_queue.append(item)
+        self._refresh_task_queue_ui()
+        # Start from the event loop, not inline: two enqueues in a row must queue up
+        # instead of the second one running inside the first enqueue call.
+        self._schedule_pump()
+        return item
+
+    def _schedule_pump(self) -> None:
+        if self._queue_pump_pending:
+            return
+        self._queue_pump_pending = True
+        QtCore.QTimer.singleShot(0, self._pump_task_queue)
+
+    def _current_task(self) -> Optional[TaskItem]:
+        for tk in self._task_queue:
+            if tk.status == "running":
+                return tk
+        return None
+
+    def _task_running_now(self) -> bool:
+        """True while a queued item is running or a subprocess command is live."""
+        return self._device_busy()
+
+    def _device_busy(self) -> bool:
+        """True while anything owns the device: a live command or a queue runner.
+
+        Covers the frozen build too, where ``_run_gpt_tool_inline`` never sets
+        ``_active_process`` and a Popen-only check would miss it.
+        """
+        proc = getattr(self, "_active_process", None)
+        if proc is not None and proc.poll() is None:
+            return True
+        return any(tk.status == "running" for tk in self._task_queue)
+
+    def _pump_task_queue(self) -> None:
+        """Run the next pending item; re-enter via the event loop when it ends."""
+        self._queue_pump_pending = False
+        if self._queue_running:
+            return
+        # A directly launched operation owns the device; starting a queued batch now
+        # would put two gpt_tool processes on the same disk. The live task re-kicks
+        # the pump when it settles.
+        if self._device_busy():
+            return
+        nxt = next((tk for tk in self._task_queue if tk.status == "pending"), None)
+        if nxt is None:
+            self._refresh_task_queue_ui()
+            return
+        self._queue_running = True
+        nxt.status = "running"
+        nxt.progress = 0.0
+        nxt.speed_bps = 0.0
+        self._refresh_task_queue_ui()
+        rc, err = 0, None
+        try:
+            rc = nxt.runner() if callable(nxt.runner) else 0
+        except Exception as e:  # a failing task must not wedge the queue
+            rc, err = 1, e
+            self.append_log(self._t(f"任务失败：{nxt.kind} {nxt.target} — {e}", f"Task failed: {nxt.kind} {nxt.target} — {e}"))
+        finally:
+            if nxt.status == "running":  # not already marked stopped by the user
+                nxt.status = "done" if (rc == 0 and err is None) else "failed"
+            if err is not None:
+                nxt.detail = str(err)
+            elif rc:
+                nxt.detail = f"exit={rc}"
+            if nxt.status == "failed" and getattr(self, "_queue_stop_on_error", False):
+                # A failed device write must not be followed by more writes.
+                for rest in self._task_queue:
+                    if rest.status == "pending":
+                        rest.status = "stopped"
+                        rest.detail = self._t("前序任务失败，已停止", "stopped after earlier failure")
+            self._queue_running = False
+            # 队列项结束：完成音与消息音不同，用户不看屏幕也能分辨。
+            # 用户主动停止的不算「完成」，不响。
+            if nxt.status in {"done", "failed"}:
+                self._notifier.task_finished(nxt.status == "done")
+            self._refresh_task_queue_ui()
+        self._schedule_pump()
+
+    def _enqueue_serial(self, jobs, on_finished=None) -> None:
+        """Queue several operations to run one after another.
+
+        ``jobs`` is a list of ``(kind, target, runner)`` where runner returns an
+        exit code. A failing job stops the rest of the batch (device writes must
+        not continue after an error), and ``on_finished`` receives the per-item
+        results once the last one settles.
+        """
+        total = len(jobs)
+        results: List[Tuple[str, str, str]] = []
+        self._queue_stop_on_error = True
+
+        def _settle(target: str, status: str, detail: str = "") -> None:
+            results.append((target, status, detail))
+            if len(results) >= total and on_finished is not None:
+                snapshot = list(results)
+                QtCore.QTimer.singleShot(0, lambda: on_finished(snapshot))
+
+        def _make(kind: str, target: str, runner):
+            def _run():
+                try:
+                    rc = runner()
+                except Exception as e:
+                    _settle(target, "failed", str(e))
+                    raise
+                _settle(target, "done" if rc == 0 else "failed", "" if rc == 0 else f"exit={rc}")
+                return rc
+            return _run
+
+        for kind, target, runner in jobs:
+            self.enqueue_task(kind, target, _make(kind, target, runner))
+
+    def clear_pending_tasks(self) -> None:
+        """Drop everything still waiting; the running item keeps going.
+
+        Kept as a programmatic escape hatch only. The task-queue tab no longer offers
+        a「清空队列」button: the prototype's queue is a history, and each row has its own
+        stop control (``stop_task``).
+        """
+        n = 0
+        for tk in self._task_queue:
+            if tk.status == "pending":
+                tk.status = "stopped"
+                n += 1
+        if n:
+            self.append_log(self._t(f"已清空队列中 {n} 个待执行任务。", f"Cleared {n} pending task(s)."))
+        self._refresh_task_queue_ui()
+
+    def stop_task(self, task_id: int) -> None:
+        """Stop one item: pending is simply dropped, running goes through abort."""
+        for tk in self._task_queue:
+            if tk.id != task_id:
+                continue
+            if tk.status == "pending":
+                tk.status = "stopped"
+                self._refresh_task_queue_ui()
+            elif tk.status == "running":
+                self.on_abort_task()
+            return
+
+    def _update_running_task_progress(
+        self, pct: float, speed_bps: float, eta_sec: Optional[float] = None
+    ) -> None:
+        tk = self._current_task()
+        if tk is None:
+            return
+        tk.progress = max(0.0, min(100.0, float(pct)))
+        tk.speed_bps = float(speed_bps or 0)
+        tk.eta_sec = eta_sec
+        self._refresh_task_queue_ui()
+
     def _run_in_thread(self, fn, done_cb):
         """Run ``fn`` on a worker thread; always invoke ``done_cb`` on the UI thread.
 
         Must retain worker/thread refs until finished (otherwise Python GC aborts the job,
         leaving UI stuck e.g. on「扫描中…»). Hop through a QObject Slot on ``self``.
         """
-        th = QtCore.QThread(self)
+        _install_bg_jobs_guard()
+        th = QtCore.QThread()
         worker = Worker(fn)
         worker.moveToThread(th)
 
-        host = self
+        job: Dict[str, Any] = {"thread": th, "worker": worker, "hop": None}
+        _HOST_BG_JOBS.append(job)
 
         class _UiHop(QtCore.QObject):
             @QtCore.Slot(object, object)
@@ -12435,21 +19682,16 @@ class MainWindow(QtWidgets.QMainWindow):
                         th.wait(5000)
                     except Exception:
                         pass
-                    jobs = getattr(host, "_bg_thread_jobs", None)
-                    if isinstance(jobs, list):
-                        for i, j in enumerate(list(jobs)):
-                            if j.get("thread") is th:
-                                try:
-                                    jobs.pop(i)
-                                except Exception:
-                                    pass
-                                break
+                    try:
+                        _HOST_BG_JOBS.remove(job)
+                    except ValueError:
+                        pass
                     self.deleteLater()
 
-        hop = _UiHop(self)
-        if not hasattr(self, "_bg_thread_jobs") or self._bg_thread_jobs is None:
-            self._bg_thread_jobs = []
-        self._bg_thread_jobs.append({"thread": th, "worker": worker, "hop": hop})
+        # hop 同样不挂父对象：窗口先析构时会销毁 hop 的 C++ 对象，
+        # 而 worker.finished 仍连着它。
+        hop = _UiHop()
+        job["hop"] = hop
 
         th.started.connect(worker.run)
         # AutoConnection: emitter on worker thread, receiver on UI → Queued.
@@ -12492,11 +19734,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 start_off = int(p.get("start_offset_bytes"))
                 size_b = int(p.get("size_bytes"))
                 item_ck = QtWidgets.QTableWidgetItem("")
-                item_ck.setFlags(item_ck.flags() | QtCore.Qt.ItemIsUserCheckable)
+                item_ck.setFlags(item_ck.flags() & ~QtCore.Qt.ItemFlag.ItemIsUserCheckable)
                 item_ck.setCheckState(QtCore.Qt.Unchecked)
                 item_ck.setTextAlignment(QtCore.Qt.AlignCenter)
                 self.table.setItem(i, self.COL_CHECK, item_ck)
-                self.table.setItem(i, self.COL_INDEX, QtWidgets.QTableWidgetItem(str(p.get("index"))))
+                self.table.setItem(i, self.COL_INDEX, make_partition_index_item(int(p.get("index")), str(p.get("name"))))
                 self.table.setItem(i, self.COL_NAME, QtWidgets.QTableWidgetItem(str(p.get("name"))))
                 item_lba0 = QtWidgets.QTableWidgetItem(fmt_hex(first_lba))
                 item_lba0.setToolTip(str(first_lba))
@@ -12510,11 +19752,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 item_size = QtWidgets.QTableWidgetItem(fmt_size(size_b))
                 item_size.setToolTip(str(size_b))
                 self.table.setItem(i, self.COL_SIZE, item_size)
-                self.table.setItem(i, self.COL_TYPEGUID, QtWidgets.QTableWidgetItem(str(p.get("type_guid"))))
+                self.table.setItem(i, self.COL_TYPEGUID, make_partition_type_item(str(p.get("type_guid"))))
                 self.table.setItem(i, self.COL_READ_STATUS, QtWidgets.QTableWidgetItem(self._t("未读出", "Not read")))
                 self.table.setItem(i, self.COL_FILE_PATH, QtWidgets.QTableWidgetItem(""))
                 self.table.setItem(i, self.COL_WRITE_STATUS, QtWidgets.QTableWidgetItem(self._t("未写入", "Not written")))
+                item_bk = QtWidgets.QTableWidgetItem("")
+                item_bk.setFlags(item_bk.flags() | QtCore.Qt.ItemIsUserCheckable)
+                item_bk.setCheckState(QtCore.Qt.Unchecked)
+                item_bk.setTextAlignment(QtCore.Qt.AlignCenter)
+                self.table.setItem(i, self.COL_BACKUP, item_bk)
+            self._sync_part_map_partitions(self.table, parts)
             self._refresh_action_buttons_by_state()
+            self._refresh_partition_selection_count()
             self.append_log(self._t(f"分析完成：{len(parts)} 个分区。", f"Analyze completed: {len(parts)} partition(s)."))
         except Exception as e:
             self.append_log(self._t(f"分析失败：{e}", f"Analyze failed: {e}"))
@@ -12522,6 +19771,590 @@ class MainWindow(QtWidgets.QMainWindow):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
             self._refresh_action_buttons_by_state()
+
+    def _reader_serial_key(self, d: Optional[DiskInfo]) -> str:
+        if d is None:
+            return ""
+        return (str(d.serial_number or "").strip().upper() or f"pnp:{d.pnp_device_id}".strip().upper() or f"disk:{d.friendly_name}")[:120]
+
+    def _is_hideable_reader(self, d: Optional[DiskInfo]) -> bool:
+        """
+        A disk whose letters we may hide.
+
+        Branded readers are matched by name/VID. Some multi-slot readers (e.g.
+        "Generic STORAGE DEVICE") expose no vendor string, so a USB disk exposing
+        many partitions is treated as a reader too. A normal USB stick has one
+        volume and is therefore never affected.
+        """
+        if d is None:
+            return False
+        if d.is_branded_reader():
+            return True
+        if str(d.bus_type or "").upper() != "USB":
+            return False
+        return int(self._partition_counts.get(int(d.number), 0)) >= 4
+
+    def _reader_disk(self) -> Optional[DiskInfo]:
+        for d in self._disks or []:
+            if d.is_branded_reader():
+                return d
+        for d in self._disks or []:
+            if self._is_hideable_reader(d):
+                return d
+        return None
+
+    def _update_hide_letters_status(self) -> None:
+        if not hasattr(self, "lb_hide_letters_status"):
+            return
+        total = sum(len(v) for v in self._hidden_letters_by_serial.values())
+        if not _disk_backend_is_admin():
+            self.lb_hide_letters_status.setText(self._t("需要管理员权限", "Admin required"))
+        elif total:
+            self.lb_hide_letters_status.setText(self._t(f"已隐藏 {total} 个盘符", f"{total} letter(s) hidden"))
+        else:
+            self.lb_hide_letters_status.setText(self._t("未隐藏", "Not hidden"))
+        if hasattr(self, "btn_restore_drive_letters"):
+            self.btn_restore_drive_letters.setEnabled(bool(total) and _disk_backend_is_admin())
+
+    def _hide_letters_for_reader(self, d: DiskInfo) -> None:
+        key = self._reader_serial_key(d)
+        if key in self._hidden_letters_by_serial:
+            return
+        if getattr(self, "_hide_letters_pending", False):
+            return
+        self._hide_letters_pending = True
+        self._update_hide_letters_status()
+
+        def _work():
+            return _hide_all_drive_letters(d)
+
+        def _done(res, err, th):
+            self._hide_letters_pending = False
+            try:
+                if err is not None or not isinstance(res, tuple):
+                    self.append_log(
+                        self._t(f"隐藏盘符失败：{err}", f"Hide drive letters failed: {err}")
+                    )
+                    return
+                ok, msg, removed = res
+                if ok and removed:
+                    self._hidden_letters_by_serial[key] = list(removed)
+                    letters = ", ".join(letter for _pn, letter in removed)
+                    self.append_log(
+                        self._t(
+                            f"已隐藏烧录器盘符：{letters}（仍可通过 PhysicalDrive{d.number} 读写）",
+                            f"Hidden reader drive letters: {letters} (still readable via PhysicalDrive{d.number})",
+                        )
+                    )
+                elif not ok:
+                    self.append_log(
+                        self._t(
+                            f"隐藏盘符失败（需要管理员权限）：{msg}",
+                            f"Hide drive letters failed (admin required): {msg}",
+                        )
+                    )
+            finally:
+                self._update_hide_letters_status()
+
+        self._run_in_thread(_work, _done)
+
+    @QtCore.Slot()
+    def _on_device_presence_changed(self) -> None:
+        """Called when a USB device arrives/removes: rescan and auto-hide if needed."""
+        # Refresh the device page even when letter auto-hide is switched off.
+        self._refresh_device_info_panel()
+        self._refresh_action_buttons_by_state()
+        if not self._hide_letters_auto:
+            return
+        reader = self._reader_disk()
+        present = reader is not None
+        if present and not self._last_reader_presence:
+            self.append_log(self._t("检测到烧录器已接入。", "Reader connected."))
+            if _disk_backend_is_admin() and reader is not None:
+                self._hide_letters_for_reader(reader)
+        elif not present and self._last_reader_presence:
+            self.append_log(self._t("烧录器已拔出。", "Reader disconnected."))
+            self._hidden_letters_by_serial.clear()
+            self._update_hide_letters_status()
+        self._last_reader_presence = present
+
+    def _install_device_change_watch(self) -> None:
+        """Listen for WM_DEVICECHANGE so insertion is handled immediately."""
+        if os.name != "nt":
+            return
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            self._wm_devicechange_handler = None
+            # Qt delivers WM_DEVICECHANGE through nativeEvent; no window proc hook needed.
+            _ = (user32, wintypes)
+        except Exception:
+            self._wm_devicechange_handler = None
+
+    def nativeEvent(self, event_type, message):
+        """Handle WM_DEVICECHANGE (USB arrival/removal) on Windows."""
+        if os.name == "nt":
+            try:
+                msg = ctypes.cast(int(message), ctypes.POINTER(ctypes.c_uint * 4)).contents
+                if msg[1] == 0x0219:  # WM_DEVICECHANGE
+                    QtCore.QTimer.singleShot(1200, self._on_device_change_debounced)
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
+    def _on_device_change_debounced(self) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        if getattr(self, "_device_change_pending", False):
+            return
+        self._device_change_pending = True
+
+        def _work():
+            return scan_disks()
+
+        def _done(res, err, th):
+            self._device_change_pending = False
+            try:
+                if err is None and isinstance(res, list):
+                    self._filter_disconnected_disks(res)
+                    self._disks = res
+                    try:
+                        self._partition_counts = _partition_counts()
+                    except Exception:
+                        pass
+                    # A new device must become selectable without a manual scan,
+                    # while an unplugged one must disappear from the list.
+                    self._sync_disk_list_after_hotplug()
+                    self._on_device_presence_changed()
+                    # 插入即自检：读一次 GPT，能用的就自动选中并标注出来。
+                    self._probe_inserted_disks_gpt(self._disks)
+            finally:
+                self._update_hide_letters_status()
+
+        self._run_in_thread(_work, _done)
+
+    # ------------------------------------------------------------------
+    # 热插拔后的 GPT 自检与自动选盘
+    # ------------------------------------------------------------------
+    def _gpt_probe_ready_map(self) -> Dict[int, bool]:
+        """磁盘号 → 是否有可用 GPT。
+
+        只收录**确实读到过**的结果：探测失败（无权限、离线）的磁盘不入表，
+        按「未知」参与排序，否则会被误判成「没有 GPT」而永远选不中。
+        """
+        out: Dict[int, bool] = {}
+        for num, probe in (self._gpt_probe_by_disk or {}).items():
+            if probe is not None and getattr(probe, "readable", True):
+                out[int(num)] = bool(probe.is_usable)
+        return out
+
+    def _probe_inserted_disks_gpt(self, disks: Optional[List[Any]] = None) -> None:
+        """对刚插入的磁盘后台读一次 GPT，完成后自动选中并刷新标注。
+
+        只读 LBA0/LBA1/分区项数组，成本约一次扇区读，所以每次热插拔都能跑；
+        已经探测过的磁盘号直接跳过，重插同一设备不会反复读。
+        """
+        pool = list(disks if disks is not None else (self._disks or []))
+        # 拔掉的磁盘要丢掉缓存：同一盘号重新插入时必须重新探测，否则会沿用旧结论。
+        present = {int(d.number) for d in pool}
+        for num in [n for n in self._gpt_probe_by_disk if n not in present]:
+            self._gpt_probe_by_disk.pop(num, None)
+        todo = [
+            d
+            for d in pool
+            if int(d.number) not in self._gpt_probe_by_disk and int(d.number) not in self._gpt_probe_pending
+        ]
+        if not todo:
+            # 没有新磁盘也要重算一次：可能是拔出导致的列表变化。
+            self._auto_select_burner_disk(announce=False)
+            return
+        for d in todo:
+            self._gpt_probe_pending.add(int(d.number))
+        self._gpt_probe_seq += 1
+        seq = self._gpt_probe_seq
+
+        def _work():
+            out = {}
+            for d in todo:
+                try:
+                    path = _disk_backend_path(d)
+                except Exception as e:
+                    out[int(d.number)] = gpt_probe.GptProbe(reason=f"path: {e}", readable=False)
+                    continue
+                out[int(d.number)] = gpt_probe.read_gpt_probe(path)
+            return out
+
+        def _done(res, err, th):
+            for d in todo:
+                self._gpt_probe_pending.discard(int(d.number))
+            if err is not None or not isinstance(res, dict):
+                return
+            if seq != self._gpt_probe_seq and not self._disks:
+                return
+            self._gpt_probe_by_disk.update(res)
+            self._auto_select_burner_disk(announce=True)
+            self._sync_disk_picker_button()
+            self._refresh_gpt_probe_hint()
+
+        self._run_in_thread(_work, _done)
+
+    def _disk_gpt_usable(self, d: Optional[Any]) -> bool:
+        """当前磁盘是否「符合要求」：探测到可用的 GPT 分区表。"""
+        if d is None:
+            return False
+        probe = self._gpt_probe_by_disk.get(int(d.number))
+        return bool(probe is not None and probe.is_usable)
+
+    def _confirm_disk_switch(self, cur: Any, target: Any) -> bool:
+        """已有合格设备时，问用户要不要切到新插入的设备。"""
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            self._t("切换设备", "Switch device"),
+            self._t(
+                f"检测到新的可用设备：\n{target.short_title}\n\n当前正在使用：\n{cur.short_title}\n\n要切换到新设备吗？",
+                f"A new usable device was detected:\n{target.short_title}\n\nCurrently in use:\n{cur.short_title}\n\nSwitch to the new device?",
+            ),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        return ans == QtWidgets.QMessageBox.Yes
+
+    def _auto_select_burner_disk(self, *, announce: bool = True, ask: bool = True) -> None:
+        """插入设备后选中「最适合烧录」的磁盘。
+
+        规则：**没有**合格设备时自动切换；已经接入了合格设备（有可用 GPT）时，
+        多设备情形下不夺走当前选择，改为弹窗询问，用户拒绝后同一设备不再追问。
+        """
+        disks = self._disks or []
+        if not disks or not hasattr(self, "combo_disk"):
+            return
+        idx = _preferred_burner_disk_index(disks, self._gpt_probe_ready_map())
+        if idx < 0 or idx >= len(disks):
+            return
+        target = disks[idx]
+        cur = self.current_disk()
+        if cur is not None and int(cur.number) == int(target.number):
+            self._auto_selected_disk = int(target.number)
+            return
+        # 已有合格设备在用：只在确实有多台设备时询问，且尊重用户的拒绝。
+        if ask and cur is not None and self._disk_gpt_usable(cur) and len(disks) > 1:
+            if int(target.number) in self._switch_declined:
+                return
+            if not self._confirm_disk_switch(cur, target):
+                self._switch_declined.add(int(target.number))
+                self.append_log(
+                    self._t(
+                        f"保留当前设备 {cur.short_title}（未切换到 {target.short_title}）。",
+                        f"Kept {cur.short_title} (did not switch to {target.short_title}).",
+                    )
+                )
+                return
+        self._suppress_disk_changed = True
+        try:
+            self.combo_disk.setCurrentIndex(idx)
+        finally:
+            self._suppress_disk_changed = False
+        self._auto_selected_disk = int(target.number)
+        self.on_disk_changed()
+        if announce:
+            probe = self._gpt_probe_by_disk.get(int(target.number))
+            if probe is not None and probe.is_usable:
+                self.append_log(
+                    self._t(
+                        f"已自动选中 {target.short_title}：检测到 GPT 分区表（{probe.partition_count} 个分区）。",
+                        f"Auto-selected {target.short_title}: GPT partition table found ({probe.partition_count} partition(s)).",
+                    )
+                )
+            else:
+                self.append_log(
+                    self._t(
+                        f"已自动选中 {target.short_title}。",
+                        f"Auto-selected {target.short_title}.",
+                    )
+                )
+
+    def _refresh_gpt_probe_hint(self) -> None:
+        """顶部选择条上的 GPT 自检说明（有 GPT 才显示绿色提示）。"""
+        if not hasattr(self, "lb_disk_picker_gpt"):
+            return
+        d = self.current_disk()
+        probe = self._gpt_probe_by_disk.get(int(d.number)) if d is not None else None
+        if d is None:
+            self.lb_disk_picker_gpt.hide()
+            return
+        if probe is None:
+            if int(d.number) in self._gpt_probe_pending:
+                self.lb_disk_picker_gpt.setText(self._t("检测分区表…", "Checking GPT…"))
+                self.lb_disk_picker_gpt.setProperty("tone", "busy")
+                self.lb_disk_picker_gpt.setToolTip("")
+                self.lb_disk_picker_gpt.show()
+            else:
+                self.lb_disk_picker_gpt.hide()
+        elif probe.is_usable:
+            n = int(probe.partition_count)
+            self.lb_disk_picker_gpt.setText(self._t(f"GPT · {n} 分区", f"GPT · {n} part."))
+            self.lb_disk_picker_gpt.setProperty("tone", "ok")
+            names = "、".join([x for x in probe.names[:6] if x]) or "—"
+            self.lb_disk_picker_gpt.setToolTip(
+                self._t(
+                    f"已检测到 GPT 分区表，共 {n} 个分区。\n磁盘 GUID：{probe.disk_guid or '—'}\n前几个分区：{names}",
+                    f"GPT partition table detected, {n} partition(s).\nDisk GUID: {probe.disk_guid or '—'}\nFirst partitions: {names}",
+                )
+            )
+            self.lb_disk_picker_gpt.show()
+        else:
+            self.lb_disk_picker_gpt.setText(self._t("无 GPT", "No GPT"))
+            self.lb_disk_picker_gpt.setProperty("tone", "warn")
+            self.lb_disk_picker_gpt.setToolTip(str(probe.reason or ""))
+            self.lb_disk_picker_gpt.show()
+        _polish_dynamic_props(self.lb_disk_picker_gpt)
+
+    def _sync_disk_list_after_hotplug(self) -> None:
+        """Reflect a hot-plug rescan in the picker, keeping the current selection."""
+        if not hasattr(self, "combo_disk"):
+            return
+        cur = self.current_disk()
+        cur_number = int(cur.number) if cur is not None else None
+        prev_idx = self.combo_disk.currentIndex()
+        self._suppress_disk_changed = True
+        try:
+            self.combo_disk.clear()
+            for d in self._disks or []:
+                self.combo_disk.addItem(d.display)
+            target = -1
+            if cur_number is not None:
+                for i, d in enumerate(self._disks or []):
+                    if int(d.number) == cur_number:
+                        target = i
+                        break
+            if target < 0 and self._disks:
+                # Selection vanished (unplugged): prefer a reader, else clamp.
+                pref = _preferred_scanned_disk_index(self._disks)
+                target = pref if 0 <= pref < len(self._disks) else min(max(prev_idx, 0), len(self._disks) - 1)
+            if target >= 0:
+                self.combo_disk.setCurrentIndex(target)
+        finally:
+            self._suppress_disk_changed = False
+        self._sync_disk_picker_button()
+
+    @QtCore.Slot()
+    def on_disconnect_device(self) -> None:
+        """Safely detach the selected disk, then drop it from the device list."""
+        d = self.current_disk()
+        if d is None:
+            self.append_log(self._t("没有选中的设备可断开。", "No selected device to disconnect."))
+            return
+        if not self._can_disconnect(d):
+            # Guard the entry point too: a shortcut or scripted call must not bypass
+            # the internal-disk restriction enforced by the button state.
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("无法断开", "Cannot Disconnect"),
+                self._t(
+                    "仅支持外接 USB 设备；内置硬盘不可断开。",
+                    "Only external USB devices can be disconnected; internal disks are excluded.",
+                ),
+            )
+            return
+        if getattr(self, "_disconnect_busy", False):
+            return
+        # A running read/write holds the volume open; refusing here is the whole
+        # point of a "safe" disconnect instead of yanking the cable.
+        proc = getattr(self, "_active_process", None)
+        if proc is not None and proc.poll() is None:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("任务进行中", "Task Running"),
+                self._t(
+                    "当前有读写任务正在运行，请先中止任务再断开设备。",
+                    "A read/write task is running. Abort it before disconnecting.",
+                ),
+            )
+            return
+        if not self._confirm_action(
+            title_zh="确认断开设备",
+            title_en="Confirm Disconnect",
+            body_zh=(
+                f"将安全断开 {d.short_title}（PhysicalDrive {d.number}）：\n"
+                "刷写缓存 → 卸载卷 → 磁盘离线。\n\n"
+                "断开后会从设备列表移除，重新接入时会自动识别。"
+            ),
+            body_en=(
+                f"Safely disconnect {d.short_title} (PhysicalDrive {d.number}):\n"
+                "flush cache → unmount volumes → take disk offline.\n\n"
+                "It is removed from the device list afterwards and re-detected on re-plug."
+            ),
+            ok_zh="断开",
+            ok_en="Disconnect",
+            danger=True,
+        ):
+            return
+
+        self._disconnect_busy = True
+        self.btn_disconnect_device.setEnabled(False)
+        self.btn_disconnect_device.setText(self._t("断开中…", "Disconnecting…"))
+        disk_number = int(d.number)
+        serial_key = self._reader_serial_key(d)
+
+        def _work():
+            return _disconnect_disk_backend(disk_number)
+
+        def _done(res, err, th):
+            self._disconnect_busy = False
+            try:
+                self.btn_disconnect_device.setText(self._t("断开设备", "Disconnect"))
+                ok = False
+                msg = ""
+                if err is not None:
+                    msg = str(err)
+                elif isinstance(res, tuple) and len(res) >= 2:
+                    ok, msg = bool(res[0]), str(res[1] or "")
+                if not ok:
+                    self.append_log(self._t(f"断开设备失败：{msg}", f"Disconnect failed: {msg}"))
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        self._t("断开失败", "Disconnect Failed"),
+                        self._t(
+                            f"无法安全断开设备：{msg}\n\n可能需要管理员权限，或卷仍被占用。",
+                            f"Could not safely disconnect: {msg}\n\nAdministrator rights may be required, or a volume is still in use.",
+                        ),
+                    )
+                    return
+                self.append_log(
+                    self._t(
+                        f"已安全断开 PhysicalDrive{disk_number}，可从设备列表移除。",
+                        f"Safely disconnected PhysicalDrive{disk_number}.",
+                    )
+                )
+                self._hidden_letters_by_serial.pop(serial_key, None)
+                self._disconnected_disk_numbers.add(disk_number)
+                self._remove_disk_from_list(disk_number)
+            finally:
+                self._refresh_action_buttons_by_state()
+                self._update_hide_letters_status()
+
+        self._run_in_thread(_work, _done)
+
+    def _filter_disconnected_disks(self, disks: list) -> None:
+        """Drop disks we disconnected earlier in this session from a scan result.
+
+        Taking a disk offline does not remove it from Get-Disk, so without this a
+        hot-plug rescan would put it straight back. Once it is truly gone from a
+        scan (unplugged), forget it so a re-plug is detected again.
+        """
+        if not self._disconnected_disk_numbers:
+            return
+        present = {int(getattr(d, "number", -1)) for d in disks}
+        self._disconnected_disk_numbers &= present
+        disks[:] = [d for d in disks if int(getattr(d, "number", -1)) not in self._disconnected_disk_numbers]
+
+    def _remove_disk_from_list(self, disk_number: int) -> None:
+        """Drop one disk from the picker/list after a disconnect; keep the rest."""
+        keep = [d for d in (self._disks or []) if int(d.number) != int(disk_number)]
+        prev_idx = self.combo_disk.currentIndex()
+        self._disks = keep
+        self._suppress_disk_changed = True
+        try:
+            self.combo_disk.clear()
+            for d in keep:
+                self.combo_disk.addItem(d.display)
+            if keep:
+                # Keep the user's position in the list, clamped to its new length.
+                self.combo_disk.setCurrentIndex(min(max(prev_idx, 0), len(keep) - 1))
+        finally:
+            self._suppress_disk_changed = False
+        self._gpt = None
+        self.table.setRowCount(0)
+        self._device_info_sidebar_text = ""
+        self._device_info_sidebar_disk = None
+        self._reset_gpt_detect_status()
+        if not keep:
+            self._device_online_state = None
+            self._apply_device_online_ui(None, 0)
+        self._sync_disk_picker_button()
+        self._refresh_device_info_panel()
+        self._refresh_action_buttons_by_state()
+
+    @QtCore.Slot()
+    def on_restore_drive_letters(self) -> None:
+        pending = dict(self._hidden_letters_by_serial)
+        if not pending:
+            self._update_hide_letters_status()
+            return
+        if getattr(self, "_restore_letters_pending", False):
+            return
+        self._restore_letters_pending = True
+        targets = []
+        for key, saved in pending.items():
+            for d in self._disks or []:
+                if self._reader_serial_key(d) == key:
+                    targets.append((key, d, list(saved)))
+                    break
+        if not targets:
+            self._restore_letters_pending = False
+            self._update_hide_letters_status()
+            return
+
+        def _work():
+            out = []
+            for key, d, saved in targets:
+                ok, msg = _restore_drive_letters(d, saved)
+                out.append((key, ok, msg, len(saved)))
+            return out
+
+        def _done(res, err, th):
+            self._restore_letters_pending = False
+            restored = 0
+            errors: List[str] = []
+            try:
+                if err is not None or not isinstance(res, list):
+                    errors.append(str(err))
+                else:
+                    for key, ok, msg, count in res:
+                        if ok:
+                            restored += count
+                            self._hidden_letters_by_serial.pop(key, None)
+                        else:
+                            errors.append(msg)
+                if restored:
+                    self.append_log(self._t(f"已恢复 {restored} 个盘符。", f"Restored {restored} drive letter(s)."))
+                if errors:
+                    self.append_log(
+                        self._t(f"恢复盘符失败：{'; '.join(errors)}", f"Restore failed: {'; '.join(errors)}")
+                    )
+            finally:
+                self._update_hide_letters_status()
+
+        self._run_in_thread(_work, _done)
+
+    @QtCore.Slot()
+    def on_toggle_hide_drive_letters(self, checked: bool) -> None:
+        """Enable/disable automatic letter hiding for the detected reader."""
+        self._hide_letters_auto = bool(checked)
+        self._settings.setValue("ui/hide_reader_letters", bool(checked))
+        self._update_hide_letters_status()
+        if not checked:
+            self.on_restore_drive_letters()
+            return
+        if not _disk_backend_is_admin():
+            self.append_log(
+                self._t(
+                    "隐藏盘符需要管理员权限，请以管理员身份运行。",
+                    "Hiding drive letters requires administrator privileges.",
+                )
+            )
+            return
+        reader = self._reader_disk()
+        if reader is None:
+            self.append_log(
+                self._t(
+                    "当前没有识别到烧录器；插入后将自动隐藏盘符。",
+                    "No reader detected yet; letters will be hidden on insertion.",
+                )
+            )
+            return
+        self._hide_letters_for_reader(reader)
 
     @QtCore.Slot()
     def on_read_device_info(self):
@@ -12594,7 +20427,8 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         )
 
-        th = QtCore.QThread(self)
+        th = QtCore.QThread()
+        hold_bg_thread(th)
         worker = Worker(collect_device_info, disk_number, gpt_snapshot)
         worker._req_seq = req_seq  # type: ignore[attr-defined]
         worker.moveToThread(th)
@@ -12609,6 +20443,7 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.finished.connect(worker.deleteLater)
         th.finished.connect(th.deleteLater)
         def _clear_worker_refs(th_ref=th, worker_ref=worker):
+            release_bg_thread(th_ref)
             if self._device_info_thread is th_ref:
                 self._device_info_thread = None
             if self._device_info_worker is worker_ref:
@@ -12853,13 +20688,51 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         if not out_dir:
             return
+        write_paths = self._partition_write_paths()
         planned: Dict[str, str] = {}
+        skipped: List[str] = []
+        redirected: List[str] = []
         existing: List[str] = []
+        ts_dump = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_base = self._backup_dir()
         for name in names:
             p = os.path.join(out_dir, f"{name}.bin")
+            hits_write = any(self._same_abs_path(p, wp) for wp in write_paths)
+            if hits_write:
+                if self._partition_backup_checked(name):
+                    os.makedirs(backup_base, exist_ok=True)
+                    planned[name] = os.path.join(backup_base, f"{name}_{ts_dump}.bin")
+                    redirected.append(name)
+                else:
+                    skipped.append(name)
+                continue
             planned[name] = p
             if os.path.exists(p):
                 existing.append(p)
+        if skipped:
+            self.append_log(
+                self._t(
+                    f"已跳过导出（保护写入文件，未勾选备份）：{', '.join(skipped)}",
+                    f"Skipped export (protect write files, backup unchecked): {', '.join(skipped)}",
+                )
+            )
+        if redirected:
+            self.append_log(
+                self._t(
+                    f"已改写到备份目录（避免覆盖写入文件）：{', '.join(redirected)}",
+                    f"Redirected to backup dir (avoid overwriting write files): {', '.join(redirected)}",
+                )
+            )
+        if not planned:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("提示", "Notice"),
+                self._t(
+                    "所选分区均已跳过导出：目标文件是已选写入文件，且未勾选「备份」。",
+                    "All selected partitions were skipped: targets are write files and Backup is unchecked.",
+                ),
+            )
+            return
         if existing:
             msg = self._t(
                 f"目标目录存在 {len(existing)} 个同名文件。\n\n选择“是”=覆盖原文件\n选择“否”=自动重命名（_dupN）\n选择“取消”=停止本次批量导出",
@@ -12879,16 +20752,20 @@ class MainWindow(QtWidgets.QMainWindow):
                     planned[name] = self._build_nonconflict_path(planned[name])
 
         self._begin_processing_hint(
-            f"批量导出准备中，共 {len(names)} 个分区…",
-            f"Preparing batch export, {len(names)} partition(s)...",
+            f"批量导出准备中，共 {len(planned)} 个分区…",
+            f"Preparing batch export, {len(planned)} partition(s)...",
         )
         self._reset_progress()
         self._set_enabled_by_license(self.btn_dump_batch, False, "partition_read", extra_feature="batch_export")
         batch_t0 = time.time()
-        try:
-            total = len(names)
-            for idx, name in enumerate(names, 1):
-                out_path = planned[name]
+        export_names = list(planned.keys())
+        total = len(export_names)
+
+        def _one_export(idx: int, name: str):
+            """Build the runner for one partition so each becomes a queue item."""
+            out_path = planned[name]
+
+            def _run() -> int:
                 self.append_log(self._t(f"[{idx}/{total}] 导出分区 {name} -> {out_path}", f"[{idx}/{total}] Export partition {name} -> {out_path}"))
                 cmd = [
                     sys.executable,
@@ -12906,36 +20783,52 @@ class MainWindow(QtWidgets.QMainWindow):
                 ]
                 rc = self._run_cmd_with_progress(cmd, timeout_sec=3600)
                 if self._task_aborted:
-                    self.append_log(self._t("批量导出已被用户中止。", "Batch export aborted by user."))
                     self._set_partition_read_status(name, self._t("已中止", "Aborted"))
-                    return
+                    return 1
                 if rc != 0:
                     self._set_status("failed")
                     self._set_partition_read_status(name, self._t("失败", "Failed"))
-                    raise RuntimeError(self._t(f"导出分区 {name} 失败，exit_code={rc}", f"Export partition {name} failed, exit_code={rc}"))
+                    return rc
                 if (not os.path.exists(out_path)) or os.path.getsize(out_path) <= 0:
                     self._set_status("failed")
                     self._set_partition_read_status(name, self._t("失败", "Failed"))
-                    raise RuntimeError(self._t(f"导出分区 {name} 后文件无效。", f"Exported file for {name} is invalid."))
+                    return 1
                 self._set_partition_read_status(name, self._t("成功", "Success"))
                 self._file_graph_record(out_path, note=f"批量导出 {name}")
+                return 0
+
+            return _run
+
+        def _on_batch_done(results) -> None:
+            self._set_enabled_by_license(self.btn_dump_batch, True, "partition_read", extra_feature="batch_export")
+            failed = [r for r in results if r[1] != "done"]
+            if failed:
+                self._set_status("failed")
+                self.append_log(
+                    self._t(
+                        f"批量导出未全部完成：成功 {len(results) - len(failed)}，失败/中止 {len(failed)}。",
+                        f"Batch export incomplete: {len(results) - len(failed)} done, {len(failed)} failed/aborted.",
+                    )
+                )
+                return
             self.progress.setValue(100)
             self._set_status("success")
-            self.append_log(self._t(f"批量导出完成，共 {total} 个分区。", f"Batch export completed, total {total} partition(s)."))
+            skip_note = f"；跳过 {len(skipped)} 个" if skipped else ""
+            skip_note_en = f"; skipped {len(skipped)}" if skipped else ""
+            self.append_log(self._t(f"批量导出完成，共 {total} 个分区{skip_note}。", f"Batch export completed, total {total} partition(s){skip_note_en}."))
             self._present_io_done_dialog(
                 title_zh="批量导出完成",
                 title_en="Batch export completed",
-                body_zh=f"已导出 {total} 个分区到：\n{out_dir}",
-                body_en=f"Exported {total} partition(s) to:\n{out_dir}",
+                body_zh=f"已导出 {total} 个分区到：\n{out_dir}" + (f"\n跳过 {len(skipped)} 个（保护写入文件）。" if skipped else ""),
+                body_en=f"Exported {total} partition(s) to:\n{out_dir}" + (f"\nSkipped {len(skipped)} (protect write files)." if skipped else ""),
                 elapsed_sec=max(0.0, time.time() - batch_t0),
                 open_path=out_dir,
             )
-        except Exception as e:
-            self._set_status("failed")
-            self.append_log(self._t(f"批量导出失败：{e}", f"Batch export failed: {e}"))
-            QtWidgets.QMessageBox.critical(self, self._t("批量导出失败", "Batch Export Failed"), str(e))
-        finally:
-            self._set_enabled_by_license(self.btn_dump_batch, True, "partition_read", extra_feature="batch_export")
+
+        self._enqueue_serial(
+            [(self._t("导出", "Export"), name, _one_export(idx, name)) for idx, name in enumerate(export_names, 1)],
+            on_finished=_on_batch_done,
+        )
 
     @QtCore.Slot()
     def on_backup_and_write(self):
@@ -13209,13 +21102,21 @@ class MainWindow(QtWidgets.QMainWindow):
         row_files.addWidget(btn_pick)
         form.addRow(self._t("输入文件：", "Input Files:"), row_files)
 
-        cb_backup = QtWidgets.QCheckBox(self._t("写入前自动备份每个分区", "Backup each partition before write"))
-        cb_backup.setChecked(True)
+        cb_no_backup = QtWidgets.QCheckBox(self._t("统一不备份", "Skip backup for all"))
+        cb_no_backup.setChecked(False)
         cb_verify = QtWidgets.QCheckBox(self._t("写后校验（SHA256）", "Verify after write (SHA256)"))
         cb_verify.setChecked(True)
         cb_dry = QtWidgets.QCheckBox(self._t("dry-run（只预演，不写盘）", "dry-run (preview only)"))
         cb_dry.setChecked(True)
-        form.addRow(self._t("备份：", "Backup:"), cb_backup)
+        form.addRow(self._t("备份：", "Backup:"), cb_no_backup)
+        lb_backup_hint = QtWidgets.QLabel(
+            self._t(
+                "未勾选时仅对表格「备份」列已勾选的分区做写前备份。",
+                "When unchecked, only rows with Backup checked are dumped before write.",
+            )
+        )
+        lb_backup_hint.setWordWrap(True)
+        form.addRow("", lb_backup_hint)
         form.addRow(self._t("校验：", "Verify:"), cb_verify)
         form.addRow(self._t("安全：", "Safety:"), cb_dry)
 
@@ -13393,7 +21294,8 @@ class MainWindow(QtWidgets.QMainWindow):
             for idx, (name, fp, part_size) in enumerate(plans, 1):
                 self.append_log(self._t(f"[{idx}/{total}] 批量写入分区 {name} <- {fp}", f"[{idx}/{total}] Batch write {name} <- {fp}"))
                 self._set_partition_file_path(name, fp)
-                if cb_backup.isChecked():
+                do_backup = (not cb_no_backup.isChecked()) and self._partition_backup_checked(name)
+                if do_backup:
                     backup_out = os.path.join(self._backup_dir(), f"{name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin")
                     cmd_backup = [
                         sys.executable,
@@ -13473,6 +21375,171 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.critical(self, self._t("批量写入失败", "Batch Write Failed"), str(e))
         finally:
             self._set_enabled_by_license(self.btn_batch_write, True, "batch_write")
+
+    def _erase_partitions_flow(self, names: List[str], *, batch: bool) -> None:
+        feature = "batch_write" if batch else "partition_write"
+        action_zh = "批量删除" if batch else "删除分区"
+        action_en = "Batch erase" if batch else "Erase partition"
+        if not self._ensure_feature_or_warn(feature, action_zh, action_en):
+            return
+        d = self.current_disk()
+        if not d or not names:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("提示", "Notice"),
+                self._t("请先选择要删除的分区。", "Please select partition(s) to erase first."),
+            )
+            return
+        protected = [n for n in names if self._is_protected_erase_partition(n)]
+        targets = [n for n in names if not self._is_protected_erase_partition(n)]
+        if protected:
+            self.append_log(
+                self._t(
+                    f"分区含分区表，禁止删除：{', '.join(protected)}",
+                    f"Protected partition(s) cannot be erased: {', '.join(protected)}",
+                )
+            )
+        if not targets:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("提示", "Notice"),
+                self._t(
+                    "所选分区均为 gpt（含分区表），不支持删除。",
+                    "Selected partition(s) are gpt (contain the partition table) and cannot be erased.",
+                ),
+            )
+            return
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(self._t(action_zh, action_en))
+        form = QtWidgets.QFormLayout(dlg)
+        form.addRow(self._t("将擦除：", "Will erase:"), QtWidgets.QLabel(", ".join(targets)))
+        if protected:
+            form.addRow(
+                self._t("已跳过：", "Skipped:"),
+                QtWidgets.QLabel(", ".join(protected)),
+            )
+        combo_fill = QtWidgets.QComboBox()
+        combo_fill.addItem("0x00", "0x00")
+        combo_fill.addItem("0xFF", "0xFF")
+        form.addRow(self._t("填充字节：", "Fill byte:"), combo_fill)
+        cb_dry = QtWidgets.QCheckBox(self._t("dry-run（只预演，不写盘）", "dry-run (preview only)"))
+        cb_dry.setChecked(True)
+        form.addRow(self._t("安全：", "Safety:"), cb_dry)
+        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        form.addRow(btns)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        fill = str(combo_fill.currentData() or "0x00")
+        dry = cb_dry.isChecked()
+        if not dry:
+            if not self._ensure_ready_for_disk_write(d, dry_run=False):
+                return
+            if (
+                QtWidgets.QMessageBox.question(
+                    self,
+                    self._t("危险操作确认", "Dangerous Operation Confirmation"),
+                    self._t(
+                        f"即将擦除 {len(targets)} 个分区的全部内容（填充 {fill}），GPT 表项保留。\n确认继续？",
+                        f"About to erase {len(targets)} partition(s) (fill {fill}); GPT entries stay.\nContinue?",
+                    ),
+                )
+                != QtWidgets.QMessageBox.Yes
+            ):
+                return
+
+        btn = self.btn_erase_batch if batch else self.btn_erase
+        self._begin_processing_hint(
+            f"{action_zh}准备中，共 {len(targets)} 个分区…",
+            f"Preparing {action_en.lower()}, {len(targets)} partition(s)...",
+        )
+        self._reset_progress()
+        btn.setEnabled(False)
+        try:
+            total = len(targets)
+            for idx, name in enumerate(targets, 1):
+                self.append_log(
+                    self._t(
+                        f"[{idx}/{total}] 擦除分区 {name} fill={fill}",
+                        f"[{idx}/{total}] Erase partition {name} fill={fill}",
+                    )
+                )
+                cmd = [
+                    sys.executable,
+                    os.path.join(TOOLS_DIR, "gpt_tool.py"),
+                    "erase",
+                    "--disk",
+                    str(d.number),
+                    "--name",
+                    name,
+                    "--fill",
+                    fill,
+                    "--progress",
+                    "--speed-mode",
+                    self._selected_speed_mode(),
+                ]
+                if dry:
+                    cmd.append("--dry-run")
+                else:
+                    cmd.append("--i-know-what-im-doing")
+                rc = self._run_cmd_with_progress(cmd, timeout_sec=3600)
+                if self._task_aborted:
+                    self.append_log(self._t("删除分区已被用户中止。", "Partition erase aborted by user."))
+                    self._set_partition_write_status(name, self._t("已中止", "Aborted"))
+                    return
+                if rc != 0:
+                    self._set_status("failed")
+                    self._set_partition_write_status(name, self._t("失败", "Failed"))
+                    raise RuntimeError(
+                        self._t(f"擦除分区 {name} 失败，exit_code={rc}", f"Erase {name} failed, exit_code={rc}")
+                    )
+                self._set_partition_write_status(name, self._t("已擦除", "Erased"))
+            self.progress.setValue(100)
+            self._set_status("success")
+            self.append_log(
+                self._t(f"{action_zh}完成，共 {total} 个分区。", f"{action_en} completed, total {total} partition(s).")
+            )
+            self._present_io_done_dialog(
+                title_zh=f"{action_zh}完成",
+                title_en=f"{action_en} completed",
+                body_zh=f"已擦除 {total} 个分区（填充 {fill}）。",
+                body_en=f"Erased {total} partition(s) (fill {fill}).",
+                elapsed_sec=float(getattr(self, "_last_task_elapsed_sec", 0.0) or 0.0),
+                open_path=None,
+            )
+        except Exception as e:
+            self._set_status("failed")
+            self.append_log(self._t(f"{action_zh}失败：{e}", f"{action_en} failed: {e}"))
+            QtWidgets.QMessageBox.critical(self, self._t(f"{action_zh}失败", f"{action_en} Failed"), str(e))
+        finally:
+            self._set_enabled_by_license(btn, True, feature)
+
+    @QtCore.Slot()
+    def on_erase_partition(self):
+        name = self.selected_partition_name()
+        if not name:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("提示", "Notice"),
+                self._t("请先选择一个分区行。", "Please select a partition row first."),
+            )
+            return
+        self._erase_partitions_flow([name], batch=False)
+
+    @QtCore.Slot()
+    def on_erase_partitions_batch(self):
+        names = self.checked_partition_names()
+        if not names:
+            QtWidgets.QMessageBox.warning(
+                self,
+                self._t("提示", "Notice"),
+                self._t("请先勾选至少一个分区。", "Please check at least one partition first."),
+            )
+            return
+        self._erase_partitions_flow(names, batch=True)
 
     @QtCore.Slot()
     def on_restore_from_backup(self):
@@ -13813,12 +21880,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(int, int)
     def on_image_partition_table_cell_clicked(self, row: int, col: int) -> None:
+        # COL_CHECK toggling lives in _PartCheckDelegate.editorEvent.
         if col == self.COL_CHECK:
-            ck = self.image_table.item(row, self.COL_CHECK)
-            if ck:
-                ck.setCheckState(
-                    QtCore.Qt.Unchecked if ck.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked
-                )
+            if not self._image_batch_ops_mode:
+                self.image_table.selectRow(row)
             return
         if col != self.COL_FILE_PATH:
             return
@@ -13864,11 +21929,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 start_off = int(pt.get("start_offset_bytes"))
                 size_b = int(pt.get("size_bytes"))
                 item_ck = QtWidgets.QTableWidgetItem("")
-                item_ck.setFlags(item_ck.flags() | QtCore.Qt.ItemIsUserCheckable)
+                item_ck.setFlags(item_ck.flags() & ~QtCore.Qt.ItemFlag.ItemIsUserCheckable)
                 item_ck.setCheckState(QtCore.Qt.Unchecked)
                 item_ck.setTextAlignment(QtCore.Qt.AlignCenter)
                 self.image_table.setItem(i, self.COL_CHECK, item_ck)
-                self.image_table.setItem(i, self.COL_INDEX, QtWidgets.QTableWidgetItem(str(pt.get("index"))))
+                self.image_table.setItem(i, self.COL_INDEX, make_partition_index_item(int(pt.get("index")), str(pt.get("name"))))
                 self.image_table.setItem(i, self.COL_NAME, QtWidgets.QTableWidgetItem(str(pt.get("name"))))
                 item_lba0 = QtWidgets.QTableWidgetItem(fmt_hex(first_lba))
                 item_lba0.setToolTip(str(first_lba))
@@ -13882,10 +21947,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 item_size = QtWidgets.QTableWidgetItem(fmt_size(size_b))
                 item_size.setToolTip(str(size_b))
                 self.image_table.setItem(i, self.COL_SIZE, item_size)
-                self.image_table.setItem(i, self.COL_TYPEGUID, QtWidgets.QTableWidgetItem(str(pt.get("type_guid"))))
+                self.image_table.setItem(i, self.COL_TYPEGUID, make_partition_type_item(str(pt.get("type_guid"))))
                 self.image_table.setItem(i, self.COL_READ_STATUS, QtWidgets.QTableWidgetItem(self._t("未读出", "Not read")))
                 self.image_table.setItem(i, self.COL_FILE_PATH, QtWidgets.QTableWidgetItem(""))
                 self.image_table.setItem(i, self.COL_WRITE_STATUS, QtWidgets.QTableWidgetItem(self._t("未写入", "Not written")))
+            self._sync_part_map_partitions(self.image_table, parts)
             self._refresh_image_partition_buttons_state()
             self.append_log(self._t(f"镜像分析完成：{len(parts)} 个分区。", f"Image analyze done: {len(parts)} partition(s)."))
         except Exception as e:
@@ -14809,6 +22875,61 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             self.append_log(ln)
 
+    def _confirm_action(
+        self,
+        *,
+        title_zh: str,
+        title_en: str,
+        body_zh: str,
+        body_en: str,
+        ok_zh: str = "继续",
+        ok_en: str = "Continue",
+        danger: bool = False,
+    ) -> bool:
+        """Unified confirmation card for destructive actions.
+
+        Replaces the scattered QMessageBox.question calls so every irreversible
+        operation reads the same: title, body, then Cancel / Continue with the
+        destructive action styled as danger.
+        """
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(self._t(title_zh, title_en))
+        dlg.setMinimumWidth(420)
+        outer = QtWidgets.QVBoxLayout(dlg)
+        outer.setContentsMargins(16, 16, 16, 16)
+        outer.setSpacing(12)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("contentCard")
+        card_lay = QtWidgets.QVBoxLayout(card)
+        card_lay.setContentsMargins(16, 16, 16, 16)
+        card_lay.setSpacing(8)
+        lb_title = QtWidgets.QLabel(self._t(title_zh, title_en))
+        lb_title.setObjectName("cardTitle")
+        lb_body = QtWidgets.QLabel(self._t(body_zh, body_en))
+        lb_body.setObjectName("cardSubtitle")
+        lb_body.setWordWrap(True)
+        card_lay.addWidget(lb_title)
+        card_lay.addWidget(lb_body)
+        outer.addWidget(card)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        btn_cancel = QtWidgets.QPushButton(self._t("取消", "Cancel"))
+        btn_cancel.setObjectName("ghostBtn")
+        btn_ok = QtWidgets.QPushButton(self._t(ok_zh, ok_en))
+        btn_ok.setObjectName("dangerBtn" if danger else "primaryBtn")
+        row.addWidget(btn_cancel)
+        row.addWidget(btn_ok)
+        outer.addLayout(row)
+
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok.clicked.connect(dlg.accept)
+        # Cancel is the default: Enter must not confirm a destructive action.
+        btn_cancel.setDefault(True)
+        return dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
+
     def _present_io_done_dialog(
         self,
         *,
@@ -14875,7 +22996,103 @@ class MainWindow(QtWidgets.QMainWindow):
             btn_open.clicked.connect(_open_folder)
         dlg.exec()
 
+    def _describe_cmd(self, cmd: List[str]) -> Tuple[str, str]:
+        """Human label for a gpt_tool command: (kind, target) for the queue row.
+
+        The queue lists what ran, so a directly launched operation needs the same
+        「导出 / 写入」naming the batch path uses instead of a raw argv dump."""
+
+        args = [str(a) for a in cmd]
+
+        def _opt(name: str) -> str:
+            try:
+                return args[args.index(name) + 1]
+            except (ValueError, IndexError):
+                return ""
+
+        sub = ""
+        for i, a in enumerate(args):
+            if a.lower().endswith("gpt_tool.py") and i + 1 < len(args):
+                sub = args[i + 1]
+                break
+        disk = _opt("--disk")
+        name = _opt("--name")
+        size = _opt("--size")
+        offset = _opt("--offset")
+        where = self._t(f"磁盘 {disk}", f"disk {disk}") if disk else ""
+        span = f"{offset} +{size}" if offset and size else ""
+
+        table = {
+            "dump": (self._t("导出", "Export"), name or _opt("--out")),
+            "dump-range": (self._t("读取", "Read"), " ".join(p for p in (where, span) if p)),
+            "write": (self._t("写入", "Write"), name or _opt("--in")),
+            "erase": (self._t("擦除", "Erase"), name),
+            "write-test": (self._t("写入测试", "Write test"), name),
+            "list": (self._t("解析分区", "Parse GPT"), where),
+        }
+        if sub in table:
+            kind, target = table[sub]
+            return kind, target or sub
+        exe = os.path.basename(args[0]) if args else ""
+        return self._t("命令", "Command"), exe
+
+    def _adopt_live_task(self, cmd: List[str]) -> Optional["TaskItem"]:
+        """Give a directly launched operation its own row in the task queue.
+
+        Single read/write/export actions call ``_run_cmd_with_progress`` straight from
+        the button slot instead of going through ``enqueue_task``, so without this the
+        queue tab stayed empty while an operation was plainly running — the operator
+        reads that as「任务队列不显示」. A queued job already has a row, hence the
+        ``_current_task`` guard (never list the same work twice).
+        """
+        if self._current_task() is not None:
+            return None
+        kind, target = self._describe_cmd(cmd)
+        self._task_queue_seq += 1
+        item = TaskItem(id=self._task_queue_seq, kind=kind, target=target, runner=None)
+        item.status = "running"
+        self._task_queue.append(item)
+        self._refresh_task_queue_ui()
+        return item
+
+    def _settle_live_task(self, item: Optional["TaskItem"], rc: int, err) -> None:
+        if item is not None:
+            if item.status == "running":  # not already flipped by stop_task
+                if self._task_aborted:
+                    item.status = "stopped"
+                else:
+                    item.status = "done" if (rc == 0 and err is None) else "failed"
+            if err is not None:
+                item.detail = str(err)
+            elif rc and item.status == "failed":
+                item.detail = f"exit={rc}"
+            if item.status in {"done", "failed"}:
+                self._notifier.task_finished(item.status == "done")
+            self._refresh_task_queue_ui()
+        # The device is free again: a batch enqueued during this operation was held
+        # back by the pump guard, so kick it now.
+        if any(tk.status == "pending" for tk in self._task_queue):
+            self._schedule_pump()
+
     def _run_cmd_with_progress(self, cmd: List[str], timeout_sec: int = 3600) -> int:
+        # Clear the abort flags *before* adopting: if the execution body raises
+        # before ``_exec_cmd_with_progress`` resets them, a stale「aborted」from the
+        # previous run would mislabel this task as 已停止 instead of 失败.
+        self._abort_requested = False
+        self._task_aborted = False
+        live = self._adopt_live_task(cmd)
+        rc = 1
+        err: Optional[BaseException] = None
+        try:
+            rc = self._exec_cmd_with_progress(cmd, timeout_sec=timeout_sec)
+            return rc
+        except BaseException as e:
+            err = e
+            raise
+        finally:
+            self._settle_live_task(live, rc, err)
+
+    def _exec_cmd_with_progress(self, cmd: List[str], timeout_sec: int = 3600) -> int:
         self._reset_progress()
         self._begin_prepare_progress()
         self._abort_requested = False
@@ -14884,7 +23101,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_status("running")
         t0 = time.time()
         try:
-            if getattr(sys, "frozen", False) or sys.platform == "darwin":
+            # Inline only for gpt_tool invocations: it is the one command that
+            # needs the privileged helper. Other commands must stay real
+            # subprocesses so their exit codes and output are preserved.
+            if _is_gpt_tool_cmd(cmd) and (getattr(sys, "frozen", False) or sys.platform == "darwin"):
                 args = _strip_gpt_invocation(cmd)
 
                 def _on_line(ln: str):
@@ -14940,14 +23160,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def on_abort_task(self):
-        reply = QtWidgets.QMessageBox.question(
-            self,
-            self._t("确认中止", "Confirm Abort"),
-            self._t("确认要中止当前任务吗？\n中止后当前读写会停止，已写入的数据不会自动回滚。", "Abort current task?\nRead/Write will stop, written data will not auto-rollback."),
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No,
-        )
-        if reply != QtWidgets.QMessageBox.Yes:
+        if not self._confirm_action(
+            title_zh="确认中止",
+            title_en="Confirm Abort",
+            body_zh="确认要中止当前任务吗？\n中止后当前读写会停止，已写入的数据不会自动回滚。",
+            body_en="Abort current task?\nRead/Write will stop, written data will not auto-rollback.",
+            ok_zh="中止",
+            ok_en="Abort",
+            danger=True,
+        ):
             self.append_log(self._t("已取消中止操作。", "Abort action cancelled."))
             return
         self._abort_requested = True
@@ -15182,10 +23403,264 @@ def _acquire_app_mutex() -> Optional[int]:
         return None
 
 
+_LOGIN_LINK_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+
+def parse_client_login_email(raw: str) -> str:
+    """从 uavrc://login?email= 取出邮箱。不接受令牌或验证码。"""
+    text = str(raw or "").strip()
+    if not text.lower().startswith("uavrc:"):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except Exception:
+        return ""
+    if (parsed.scheme or "").lower() != "uavrc":
+        return ""
+    action = ((parsed.netloc or "").split("@")[-1] or (parsed.path or "").strip("/").split("/")[0]).lower()
+    if action != "login":
+        return ""
+    email = (urllib.parse.parse_qs(parsed.query or "").get("email") or [""])[0].strip()
+    if not _LOGIN_LINK_RE.match(email):
+        return ""
+    return email
+
+
+_DESKTOP_AUTH_TICKET_RE = re.compile(r"^[A-Za-z0-9_\-]{8,128}$")
+
+
+def parse_desktop_auth_ticket(raw: str) -> str:
+    """从 uavrc://desktop-auth?ticket= 取出一次性 ticket。"""
+    text = str(raw or "").strip()
+    if not text.lower().startswith("uavrc:"):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except Exception:
+        return ""
+    if (parsed.scheme or "").lower() != "uavrc":
+        return ""
+    action = ((parsed.netloc or "").split("@")[-1] or (parsed.path or "").strip("/").split("/")[0]).lower()
+    if action != "desktop-auth":
+        return ""
+    ticket = (urllib.parse.parse_qs(parsed.query or "").get("ticket") or [""])[0].strip()
+    if not _DESKTOP_AUTH_TICKET_RE.match(ticket):
+        return ""
+    return ticket
+
+
+def login_email_from_argv(argv: list[str]) -> str:
+    for arg in argv[1:]:
+        email = parse_client_login_email(arg)
+        if email:
+            return email
+    return ""
+
+
+def desktop_auth_ticket_from_argv(argv: list[str]) -> str:
+    for arg in argv[1:]:
+        ticket = parse_desktop_auth_ticket(arg)
+        if ticket:
+            return ticket
+    return ""
+
+
+def register_windows_url_protocol() -> None:
+    """绿色版启动时登记当前用户的 uavrc 协议，指向正在运行的程序。"""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    try:
+        import winreg
+
+        exe = os.path.abspath(sys.executable)
+        key_path = r"Software\Classes\uavrc"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:UAVRC Protocol")
+            winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path + r"\shell\open\command") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f'"{exe}" "%1"')
+    except Exception:
+        return
+
+
+class _LoginLinkFilter(QtCore.QObject):
+    """把系统送来的 uavrc:// 深链交给统一入口。
+
+    macOS 经 QFileOpenEvent 送达（LaunchServices 保证单实例）；Windows 的深链
+    由 argv / 单实例 IPC 处理，这里只作为统一的转发点。
+    """
+
+    def __init__(self, dispatch):
+        super().__init__()
+        self._dispatch = dispatch
+
+    def eventFilter(self, obj, event):  # noqa: ANN001
+        if event.type() == QtCore.QEvent.Type.FileOpen:
+            url = ""
+            try:
+                url = event.url().toString()
+            except Exception:
+                url = ""
+            if url:
+                self._dispatch(url)
+                return True
+        return False
+
+
+class _SingleInstanceServer(QtCore.QObject):
+    """Windows 单实例：主实例监听本地套接字，第二个实例只转发深链后退出。
+
+    macOS 不需要（LaunchServices 保证一个 .app 只有一个实例），调用方按平台分支。
+    """
+
+    def __init__(self, on_payload):
+        super().__init__()
+        self._on_payload = on_payload
+        self._sockets: List[Any] = []
+        self.server = QtNetwork.QLocalServer(self) if QtNetwork is not None else None
+        self._buffers: Dict[int, bytes] = {}
+        if self.server is not None:
+            self.server.newConnection.connect(self._on_new_connection)
+
+    def listen(self) -> bool:
+        if self.server is None:
+            return False
+        if self.server.listen(SINGLE_INSTANCE_KEY):
+            return True
+        # 端口被占用：可能是崩溃后残留的套接字，也可能是真的常驻实例。
+        # 只「连得上」不算数：实例可能已隐藏窗口、甚至僵死却仍占着套接字，
+        # 那样新进程永远进不去。必须 ping 得到回执才认为它活着。
+        if _primary_responds(400):
+            return False
+        self.server.removeServer(SINGLE_INSTANCE_KEY)
+        return bool(self.server.listen(SINGLE_INSTANCE_KEY))
+
+    def _on_new_connection(self) -> None:
+        while self.server is not None and self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+            if sock is None:
+                return
+            self._sockets.append(sock)
+            self._buffers[id(sock)] = b""
+            sock.readyRead.connect(lambda s=sock: self._read(s))
+            sock.disconnected.connect(lambda s=sock: self._drop(s))
+
+    def _read(self, sock) -> None:
+        key = id(sock)
+        try:
+            data = bytes(sock.readAll().data())
+        except Exception:
+            data = b""
+        if not data:
+            return
+        buf = self._buffers.get(key, b"") + data
+        # 行协议：只分发完整的行；分片时留着等下一段 readyRead / disconnected。
+        while IPC_MSG_SEP.encode("utf-8") in buf:
+            line, buf = buf.split(IPC_MSG_SEP.encode("utf-8"), 1)
+            self._dispatch_line(line)
+        self._buffers[key] = buf
+
+    def _dispatch_line(self, raw: bytes) -> None:
+        """分发一行消息：哨兵 / ping 与深链走同一入口，不再只认 ticket 或邮箱。"""
+        text = raw.decode("utf-8", "ignore").strip()
+        if not text:
+            return
+        if text == PING_SENTINEL:
+            # 探活：新进程据此判断本实例是真活着，而不是占着套接字的僵尸。
+            self._send_pong()
+            return
+        self._on_payload(text)
+
+    def _send_pong(self) -> None:
+        if not self._sockets:
+            return
+        sock = self._sockets[-1]
+        try:
+            sock.write((PONG_PREFIX + IPC_MSG_SEP).encode("utf-8"))
+            sock.flush()
+            sock.waitForBytesWritten(200)
+        except Exception:
+            pass
+
+    def _drop(self, sock) -> None:
+        leftover = self._buffers.pop(id(sock), b"")
+        if leftover:
+            # 兼容不发换行的旧客户端：连接断开时把残段当作一条消息。
+            self._dispatch_line(leftover)
+        try:
+            self._sockets.remove(sock)
+        except ValueError:
+            pass
+        sock.deleteLater()
+
+
+def _connect_to_primary(timeout_ms: int = 300):
+    """连上已有实例的本地套接字；没有实例返回 None。"""
+    if QtNetwork is None:
+        return None
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(SINGLE_INSTANCE_KEY)
+    if not sock.waitForConnected(timeout_ms):
+        return None
+    return sock
+
+
+def _primary_responds(timeout_ms: int = 400) -> bool:
+    """ping 常驻实例并要求 pong 回执。
+
+    只判断「连得上」不够：隐藏了窗口甚至僵死的实例同样占着套接字。
+    """
+    sock = _connect_to_primary(timeout_ms)
+    if sock is None:
+        return False
+    try:
+        sock.write((PING_SENTINEL + IPC_MSG_SEP).encode("utf-8"))
+        sock.flush()
+        sock.waitForBytesWritten(200)
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+        buf = b""
+        while time.monotonic() < deadline:
+            if sock.bytesAvailable() or sock.waitForReadyRead(50):
+                buf += bytes(sock.readAll().data())
+                if PONG_PREFIX.encode("utf-8") in buf:
+                    return True
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            sock.disconnectFromServer()
+        except Exception:
+            pass
+
+
+def _forward_to_running_instance(payload: str) -> bool:
+    """把消息转发给常驻实例；成功返回 True，调用方应立即退出。
+
+    空 payload 会退化成「把窗口带到前台」的哨兵：否则用户再点一次图标
+    只会静默退出，看不到任何反应。
+    """
+    sock = _connect_to_primary(300)
+    if sock is None:
+        return False
+    text = str(payload or "").strip() or SHOW_SENTINEL
+    try:
+        sock.write((text + IPC_MSG_SEP).encode("utf-8"))
+        sock.flush()
+        sock.waitForBytesWritten(500)
+        sock.disconnectFromServer()
+    except Exception:
+        return False
+    return True
+
+
 def main():
     # Hold mutex handle on the function/module so GC does not CloseHandle early.
     global _APP_MUTEX_HANDLE  # noqa: PLW0603
     _APP_MUTEX_HANDLE = _acquire_app_mutex()
+    register_windows_url_protocol()
+    pending_login_email = {"email": login_email_from_argv(sys.argv)}
+    pending_login_ticket = {"ticket": desktop_auth_ticket_from_argv(sys.argv)}
 
     if sys.platform == "darwin":
         # Frozen ad-hoc .app: Chromium sandbox often kills QtWebEngine at startup.
@@ -15217,6 +23692,13 @@ def main():
 
     app = QtWidgets.QApplication(sys.argv)
     if sys.platform == "darwin":
+        try:
+            from ui.busy_cursor import install_macos_wait_cursor_guard
+
+            install_macos_wait_cursor_guard()
+        except Exception:
+            traceback.print_exc()
+
         def _shutdown_priv_session() -> None:
             try:
                 from disk_backend import macos_priv as _macos_priv
@@ -15226,6 +23708,28 @@ def main():
                 pass
 
         app.aboutToQuit.connect(_shutdown_priv_session)
+
+    # Windows：已有实例在跑时，只把深链转发过去并退出，绝不重复开窗口。
+    # macOS 由 LaunchServices 保证单实例，深链经 QFileOpenEvent 送达，无需这里处理。
+    if platform_paths.is_windows() and _forward_to_running_instance(" ".join(sys.argv[1:])):
+        return
+
+    # 单实例监听要尽早开始：否则两个实例同时启动时可能都抢不到套接字。
+    # 窗口还没建好前收到的深链先排队，等 dispatch_deep_link 就绪后再重放。
+    _deep_link_sink: Dict[str, Any] = {"fn": None, "queue": []}
+
+    def _receive_deep_link(payload: str) -> None:
+        fn = _deep_link_sink["fn"]
+        if fn is None:
+            _deep_link_sink["queue"].append(payload)
+        else:
+            fn(payload)
+
+    if platform_paths.is_windows():
+        _server = _SingleInstanceServer(_receive_deep_link)
+        if _server.listen():
+            app._single_instance_server = _server  # 持引用，避免被 GC 断开
+
     apply_app_theme(app)
     install_tooltip_style(app)
     if os.path.exists(APP_ICON_PATH):
@@ -15244,17 +23748,82 @@ def main():
 
     boot = BootPipeline(splash, win, parent=win)
 
+    def _apply_pending_login(email: str) -> None:
+        pending_login_email["email"] = email
+        if win.isVisible():
+            win.apply_login_link(email)
+
+    def _apply_pending_ticket(ticket: str) -> None:
+        pending_login_ticket["ticket"] = ticket
+        if win.isVisible():
+            win.apply_desktop_auth_ticket(ticket)
+
+    def dispatch_deep_link(text: str) -> None:
+        """uavrc:// 深链的唯一分发点：Windows 走单实例 IPC，macOS 走 QFileOpenEvent。"""
+        raw = str(text or "").strip()
+        if not raw:
+            return
+        # 深链到达时把窗口带到前台（可能刚被浏览器唤起）。
+        # 用 showNormal 而不是 show：窗口若是最小化，show() 不会还原。
+        try:
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+            QtWidgets.QApplication.alert(win)
+        except Exception:
+            pass
+        # 唤醒哨兵：无参启动（用户又点了一次图标）只需要把窗口带到前台。
+        if raw == SHOW_SENTINEL:
+            return
+        ticket = parse_desktop_auth_ticket(raw)
+        if ticket:
+            _apply_pending_ticket(ticket)
+            return
+        for arg in raw.split():
+            email = parse_client_login_email(arg)
+            if email:
+                _apply_pending_login(email)
+                return
+
+    app.installEventFilter(_LoginLinkFilter(dispatch_deep_link))
+
+    # 单实例通道就绪：先接管后续消息，再重放窗口建好前收到的深链。
+    _deep_link_sink["fn"] = dispatch_deep_link
+    for _queued in _deep_link_sink["queue"]:
+        dispatch_deep_link(_queued)
+    _deep_link_sink["queue"].clear()
+
     def _on_boot_finished():
         win.show()
         win.raise_()
         win.activateWindow()
         splash.finish()
+        if pending_login_email["email"]:
+            win.apply_login_link(pending_login_email["email"])
+        if pending_login_ticket["ticket"]:
+            win.apply_desktop_auth_ticket(pending_login_ticket["ticket"])
+            pending_login_ticket["ticket"] = ""
 
     boot.finished.connect(_on_boot_finished)
     boot.start()
-    sys.exit(app.exec())
+    # 关闭流程要知道「是否真的有事件循环」：有才用 event.ignore() + app.quit()
+    # 的异步收尾，否则（脚本里直接 close()）会永远等不到 quit()。
+    app._uavrc_exec_running = True
+    try:
+        rc = app.exec()
+    finally:
+        app._uavrc_exec_running = False
+    # Tear the window down explicitly. If it is left to interpreter shutdown while
+    # volume-change notifications are pending, Qt aborts the process on exit.
+    try:
+        win.deleteLater()
+        app.processEvents()
+    except Exception:
+        pass
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
     main()
+
 

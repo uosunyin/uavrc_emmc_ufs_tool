@@ -53,10 +53,19 @@ hiddenimports = [
     "web_platform.host_bridge",
     "web_platform.allowlist",
     "ui.theme",
+    "ui.busy_cursor",
     "ui.boot",
     "ui.splash",
     "ui.icons",
     "ui.tooltips",
+    "ui.chat_components",
+    "ui.friends_page",
+    "ui.messages_page",
+    "ui.msg_api",
+    "ui.notify",
+    "ui.sse_client",
+    "gpt_probe",
+    "worker",
     "PySide6.QtWebEngineWidgets",
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebChannel",
@@ -174,5 +183,8 @@ app = BUNDLE(
         "NSHighResolutionCapable": True,
         "NSRequiresAquaSystemAppearance": False,
         "LSApplicationCategoryType": "public.app-category.utilities",
+        "NSRemovableVolumesUsageDescription": (
+            "需要读取外置存储设备的分区表以分析 GPT，并在您确认后进行读写。"
+        ),
     },
 )

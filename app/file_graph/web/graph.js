@@ -146,6 +146,223 @@
     });
   }
 
+  // ------------------------------------------------------------------
+  // 分享：给好友 / 生成公开链接
+  // ------------------------------------------------------------------
+
+  function shareAction(action, payload) {
+    return call("shareAction", action, JSON.stringify(payload || {})).then(function (raw) {
+      var r = parse(raw);
+      if (!r || !r.ok) {
+        return { error: (r && r.error) || "share_unavailable" };
+      }
+      return r.data || {};
+    });
+  }
+
+  var shareCtx = { kind: "", id: "", title: "" };
+
+  function openShareFriend(kind, id, title) {
+    shareCtx = { kind: kind, id: id, title: title };
+    $("shareFriendMsg").value = "";
+    $("shareFriendErr").style.display = "none";
+    $("shareFriendSub").textContent = "对象：" + (title || id);
+    var list = $("shareFriendList");
+    list.innerHTML = '<div class="hint">正在加载好友…</div>';
+    $("shareFriendModal").classList.add("show");
+    shareAction("friends").then(function (d) {
+      var friends = (d && d.friends) || [];
+      if (!friends.length) {
+        list.innerHTML =
+          '<div class="hint">还没有可分享的好友，请先在「好友」页添加。</div>';
+        return;
+      }
+      list.innerHTML = "";
+      friends.forEach(function (f) {
+        var row = document.createElement("label");
+        row.className = "share-target";
+        var name = f.remark || f.peer_email || f.peer_id || "?";
+        row.innerHTML =
+          '<input type="radio" name="sharePeer" value="' +
+          escapeHtml(f.peer_id || "") +
+          '"/>' +
+          '<span class="av">' +
+          escapeHtml((name || "?").slice(0, 1).toUpperCase()) +
+          "</span>" +
+          '<span class="info"><span class="nm">' +
+          escapeHtml(name) +
+          '</span><span class="em">' +
+          escapeHtml(f.peer_email || "") +
+          "</span></span>";
+        list.appendChild(row);
+      });
+    });
+  }
+
+  function openShareLink(kind, id, title) {
+    shareCtx = { kind: kind, id: id, title: title };
+    $("shareLinkSub").textContent = "对象：" + (title || id);
+    $("shareLinkPassword").value = "";
+    $("shareLinkMax").value = "";
+    $("shareLinkResult").style.display = "none";
+    $("shareLinkErr").style.display = "none";
+    $("btnShareLinkCopy").style.display = "none";
+    $("btnShareLinkOpen").style.display = "none";
+    $("btnShareLinkOk").style.display = "";
+    setShareExpire("24");
+    $("shareLinkModal").classList.add("show");
+  }
+
+  function setShareExpire(hours) {
+    var box = $("shareLinkExpire");
+    box.setAttribute("data-value", String(hours));
+    var btns = box.querySelectorAll("button");
+    for (var i = 0; i < btns.length; i += 1) {
+      btns[i].className =
+        String(btns[i].getAttribute("data-value")) === String(hours) ? "active" : "";
+    }
+  }
+
+  function lastShareUrl() {
+    return $("shareLinkUrl").textContent || "";
+  }
+
+  function bindShareModals() {
+    var expire = $("shareLinkExpire");
+    if (expire) {
+      var ebtns = expire.querySelectorAll("button");
+      for (var i = 0; i < ebtns.length; i += 1) {
+        ebtns[i].onclick = function () {
+          setShareExpire(this.getAttribute("data-value"));
+        };
+      }
+    }
+
+    var cancelF = $("btnShareFriendCancel");
+    if (cancelF) {
+      cancelF.onclick = function () {
+        $("shareFriendModal").classList.remove("show");
+      };
+    }
+    var okF = $("btnShareFriendOk");
+    if (okF) {
+      okF.onclick = function () {
+        var picked = document.querySelector('input[name="sharePeer"]:checked');
+        var errBox = $("shareFriendErr");
+        if (!picked) {
+          errBox.textContent = "请选择一位好友";
+          errBox.style.display = "";
+          return;
+        }
+        errBox.style.display = "none";
+        okF.disabled = true;
+        setStatus("正在分享…");
+        shareAction("send", {
+          kind: shareCtx.kind,
+          id: shareCtx.id,
+          peer_id: picked.value,
+          message: $("shareFriendMsg").value || "",
+        }).then(function (d) {
+          okF.disabled = false;
+          if (d && d.error) {
+            errBox.textContent = d.error;
+            errBox.style.display = "";
+            return;
+          }
+          $("shareFriendModal").classList.remove("show");
+          setStatus("已分享给好友");
+        });
+      };
+    }
+
+    var cancelL = $("btnShareLinkCancel");
+    if (cancelL) {
+      cancelL.onclick = function () {
+        $("shareLinkModal").classList.remove("show");
+      };
+    }
+    var okL = $("btnShareLinkOk");
+    if (okL) {
+      okL.onclick = function () {
+        var errBox = $("shareLinkErr");
+        errBox.style.display = "none";
+        // 次数上限：空 / 非数字按 0（不限）处理，负数或小数直接拒绝，不静默改名次。
+        var maxErr = $("shareLinkMaxErr");
+        if (maxErr) { maxErr.style.display = "none"; }
+        var maxRaw = String($("shareLinkMax").value || "").trim();
+        var maxDownloads = 0;
+        if (maxRaw) {
+          var parsed = Number(maxRaw);
+          if (!isFinite(parsed) || parsed < 0 || Math.floor(parsed) !== parsed) {
+            if (maxErr) {
+              maxErr.textContent = "请输入 0 或正整数（0 表示不限）";
+              maxErr.style.display = "";
+            }
+            return;
+          }
+          maxDownloads = Math.floor(parsed);
+        }
+        okL.disabled = true;
+        setStatus("正在生成分享链接…");
+        shareAction("create_link", {
+          kind: shareCtx.kind,
+          id: shareCtx.id,
+          title: shareCtx.title,
+          expire_hours: parseInt($("shareLinkExpire").getAttribute("data-value") || "0", 10),
+          password: $("shareLinkPassword").value || "",
+          max_downloads: maxDownloads,
+        }).then(function (d) {
+          okL.disabled = false;
+          if (d && d.error) {
+            errBox.textContent = d.error;
+            errBox.style.display = "";
+            return;
+          }
+          var s = (d && d.share) || {};
+          $("shareLinkUrl").textContent = s.url || "";
+          var bits = [];
+          bits.push(s.expire_at ? "有效期至 " + String(s.expire_at).slice(0, 16) : "长期有效");
+          if (s.has_password) bits.push("需要密码");
+          if (s.max_downloads) bits.push("限 " + s.max_downloads + " 次");
+          $("shareLinkMeta").textContent = bits.join(" · ");
+          $("shareLinkResult").style.display = "";
+          $("btnShareLinkCopy").style.display = "";
+          $("btnShareLinkOpen").style.display = "";
+          $("btnShareLinkOk").style.display = "none";
+          setStatus("分享链接已生成");
+        });
+      };
+    }
+    var copyL = $("btnShareLinkCopy");
+    if (copyL) {
+      copyL.onclick = function () {
+        var url = lastShareUrl();
+        if (!url) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url);
+        } else {
+          var ta = document.createElement("textarea");
+          ta.value = url;
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            document.execCommand("copy");
+          } catch (e) {}
+          document.body.removeChild(ta);
+        }
+        setStatus("链接已复制");
+      };
+    }
+    var openL = $("btnShareLinkOpen");
+    if (openL) {
+      openL.onclick = function () {
+        var url = lastShareUrl();
+        if (!url) return;
+        call("openExternalUrl", url).then(function () {});
+      };
+    }
+  }
+
   function cloudRestoreEntity(entityId) {
     setStatus("正在从云端恢复…");
     return cloudAction("restore_entity", { entity_id: entityId }).then(function (r) {
@@ -821,6 +1038,10 @@
           );
         })() +
         '<button class="btn" id="dDelete">删除设备</button>' +
+        "</div>" +
+        '<div class="btn-row divided">' +
+        '<button class="btn" id="dShareEntityFriend" title="把整个项目档案通过好友消息分享（未上云会先上传）">分享项目给好友</button>' +
+        '<button class="btn" id="dShareEntityLink" title="生成带有效期与密码的项目分享链接">生成项目分享链接</button>' +
         "</div>";
       var typeOptions = Object.keys(TYPE_LABELS).map(function (k) {
         return { value: k, label: TYPE_LABELS[k] };
@@ -839,6 +1060,18 @@
       if (missBtn) {
         missBtn.onclick = function () {
           cloudRestoreEntity(e.id);
+        };
+      }
+      var esf = $("dShareEntityFriend");
+      if (esf) {
+        esf.onclick = function () {
+          openShareFriend("entity", e.id, e.name || "");
+        };
+      }
+      var esl = $("dShareEntityLink");
+      if (esl) {
+        esl.onclick = function () {
+          openShareLink("entity", e.id, e.name || "");
         };
       }
       $("dDelete").onclick = function () {
@@ -918,7 +1151,7 @@
         '<label class="field">备注<textarea id="dNote">' +
         escapeHtml(f.note || "") +
         "</textarea></label>" +
-        '<div class="row">' +
+        '<div class="btn-row">' +
         '<button class="btn primary" id="dSave">保存</button>' +
         '<button class="btn" id="dCloudUp">' +
         (cloud ? "重新上传" : "上传到云端") +
@@ -927,6 +1160,10 @@
           ? '<button class="btn" id="dCloudTrash" title="移入云端回收站（可恢复）">移入云端回收站</button>'
           : "") +
         '<button class="btn" id="dOpen">打开所在文件夹</button>' +
+        "</div>" +
+        '<div class="btn-row divided">' +
+        '<button class="btn" id="dShareFriend" title="通过好友消息发送这个文件（未上云会先上传）">分享给好友</button>' +
+        '<button class="btn" id="dShareLink" title="生成带有效期与密码的公开链接">生成分享链接</button>' +
         '<button class="btn" id="dLink">关联到…</button>' +
         '<button class="btn" id="dUnlink">解除设备关联</button>' +
         '<button class="btn" id="dConfirm">确认待关联</button>' +
@@ -960,6 +1197,12 @@
       };
       $("dLink").onclick = function () {
         openLinkModal(f.id);
+      };
+      $("dShareFriend").onclick = function () {
+        openShareFriend("file", f.id, f.display_name || f.path || "");
+      };
+      $("dShareLink").onclick = function () {
+        openShareLink("file", f.id, f.display_name || f.path || "");
       };
       $("dUnlink").onclick = function () {
         call("unlinkFileEntity", f.id).then(function () {
@@ -1393,6 +1636,7 @@
   function boot() {
     initNetwork();
     wireUi();
+    bindShareModals();
     window.__fgReloadData = function () {
       return reloadAll();
     };

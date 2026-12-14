@@ -206,3 +206,12 @@ class SplashWindow(QtWidgets.QWidget):
     def finish(self) -> None:
         self._spinner.stop()
         self.close()
+
+    def set_status(self, status: str) -> None:
+        """只更新状态行（关闭阶段的进度文案），不处理事件。"""
+        if status:
+            self._status.setText(str(status))
+
+    def set_busy(self) -> None:
+        """不确定进度：隐藏进度条，只留转圈与状态行。"""
+        self._bar.setVisible(False)

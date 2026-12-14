@@ -45,6 +45,7 @@
 | GPT CLI | [`tools/gpt_tool.py`](../tools/gpt_tool.py)（`--device` / 跨平台 `--disk`） |
 | 打包 | [`packaging/uavrc_desktop_macos.spec`](../packaging/uavrc_desktop_macos.spec)、[`build_macos.sh`](../build_macos.sh)、[`build_macos_legacy.sh`](../build_macos_legacy.sh) |
 | WebEngine 布局 | [`app/macos_webengine.py`](../app/macos_webengine.py)、[`tools/repair_macos_webengine_bundle.py`](../tools/repair_macos_webengine_bundle.py) |
+| macOS 15 等待光标 | [`app/ui/busy_cursor.py`](../app/ui/busy_cursor.py)（`install_macos_wait_cursor_guard`） |
 | Entitlements | [`packaging/macos/entitlements.plist`](../packaging/macos/entitlements.plist) |
 | 更新客户端 | [`app/desktop_updater.py`](../app/desktop_updater.py)（`platform` + `arch`） |
 | arm64 CI | [`.github/workflows/macos-arm64.yml`](../.github/workflows/macos-arm64.yml)、[`GITHUB_MACOS_ARM64.md`](GITHUB_MACOS_ARM64.md)、[`tools/export_github_macos.sh`](../tools/export_github_macos.sh)、[`tools/fetch_macos_arm64_dmg.sh`](../tools/fetch_macos_arm64_dmg.sh) |
@@ -54,9 +55,10 @@
 - 默认列表：过滤 `Internal`；保留 USB / 可移动 / 外置。设置「显示全部磁盘」可放宽（`disks/show_internal`）。
 - **POSIX 权限**：外置硬件盘节点通常是 `crw-r----- root operator`。控制台用户即使在 `admin` 组也**不在** `operator` 组，「完全磁盘访问（FDA）」只过 TCC、**不能**改属主，因此 `open("/dev/rdiskN")` 会 `Errno 13`。用户挂载的 DMG 可能是 `user:staff`，本进程能直接读，走快路径。
 - **会话级特权 helper**：本进程打不开目标设备时，经 `osascript` 弹一次系统密码框，后台拉起 root helper（`UAVRC_DISK_HELPER=1` 早退，不进 Qt）。helper 与 GUI 用 Unix socket（`0600` + token）通信，在 helper 内 `fork` 执行整条 `gpt_tool`。同一 GUI 进程后续操作不再弹密码；helper 随 GUI 退出（也监测 GUI PID，异常退出后自动清理），不再因空闲超时重复要求密码。用户点「取消」则提示未授权，可重试。
+- **macOS 15 挂载卷 / FSKit**：分区已挂在访达时，**即使 helper 为 root**，`open("/dev/rdiskN")` 也可能 `Errno 1 Operation not permitted`（与 Errno 13 不同）。GPT 分析/读/写在跑 `gpt_tool` 前由 helper `diskutil unmountDisk`（失败再 force）；打开设备时先 rdisk 再 disk，必要时 `authopen`。分析会推出该卷，属预期。
 - 写入前：普通权限 `diskutil unmountDisk`；失败则经 helper 再卸。
 - Helper 独立复核：子命令白名单；路径须匹配 `/dev/r?diskN`；拒绝 `disk0` 与 Internal 盘；输出文件须在用户 home / 临时目录 / 用户属主目录，完成后 `chown` 回启动用户。
-- **不是** LaunchDaemon / SMJobBless。FDA 不是读写裸盘的充分条件。
+- **不是** LaunchDaemon / SMJobBless。FDA 不是读写裸盘的充分条件；**也不能**单独解释 Errno 1（先卸载）。卸载后仍 EPERM 再查完全磁盘访问。
 
 接线入口：`app/main.py` 顶部早退分支 + `_run_gpt_tool_inline`（darwin 下预判不可读则走 `macos_priv`）。打包闸门见 §6.0。
 
@@ -249,6 +251,7 @@ python tools/sync_desktop_update_manifest.py --channel stable-legacy --platform 
 | Intel 机下到 arm64 包打不开 | 确认客户端已传 `arch=x86_64`；管理端是否配置了 `macos.x86_64` |
 | 扫不到读卡器 | 确认 USB；关闭「显示全部」时只看外置；换口/线 |
 | 写入 / GPT 分析 Permission denied（`/dev/rdiskN`） | 在系统密码框授权管理员；取消后可重试。FDA **不能**替代 POSIX 权限。仍 EBUSY 时先在访达推出卷 |
+| 分析报 `Operation not permitted` / Errno 1（helper 已授权） | 分区仍挂载（Sequoia FSKit 常见）。**v1.2.27+** 分析前会卸载整盘。仍失败：访达推出该卷；系统设置 → 隐私与安全性 → 完全磁盘访问，加入本应用后重开 |
 | 每次操作都弹密码 | 同一运行内应只弹一次；检查 `/tmp/uavrc-priv-*.log`。若有 `nohup: can't detach from console`，使用移除 `nohup` 的新包；仅退出并重开应用后才应再次授权 |
 | 点密码框「取消」 | 提示未授权，不崩溃；再次分析/读写会重新弹出 |
 | 新包装上仍 Errno 13 且不弹密码 | 接线丢失的旧包；按 §6.0 重建，确认 `check_macos_helper_bundle.py` 通过 |
@@ -259,6 +262,7 @@ python tools/sync_desktop_update_manifest.py --channel stable-legacy --platform 
 | Legacy 远程应用打不开 | 兼容包用系统浏览器打开 https；确认默认浏览器可用。文件图谱仍在应用内 |
 | 打包 .app 启动即闪退 | 气泡 tip 的 event filter 包装了 WebEngine / 状态栏内部 QObject；见 CHANGELOG「修复 macOS 打包闪退」。请用含该修复的包；本机可先 `python app/main.py` 对照 |
 | 点应用商店或文件图谱立刻闪退（SIGABRT） | PyInstaller 打乱了 `QtWebEngineCore.framework` 布局，Chromium 进程/资源不在 Qt 搜索路径。请换 **v1.2.25+**（含 §6.0 WebEngine 修复）。旧 1.2.24 可对 `.app` 跑 `python tools/repair_macos_webengine_bundle.py <app>` 后 `codesign --force --deep --sign -`。源码启动对照：`python app/main.py` |
+| macOS 15 点「分析」等按钮立刻闪退（SIGSEGV） | Qt 自带 `WaitCursor` 位图在 Sequoia 上 `CGImageCreate` 崩溃。请换含 `ui.busy_cursor` 闸门的包（**v1.2.26+**）。源码对照：`python app/main.py` 后再点分区分析 / 镜像分析 / 云上传 |
 | 文件图谱首屏崩溃 / 节点过多 | 使用 web ≥ 1.0.15：首屏只显示设备；点设备后加载文件关系。「显示未关联」会显式请求全量文件 |
 | 文件图谱拖动/缩放卡 | 求解器不停 + Retina/Intel 软件光栅；见 CHANGELOG「macOS 文件图谱卡顿」与 [`FILE_GRAPH.md`](FILE_GRAPH.md) §5/§9。请用含 web ≥ 1.0.15 的包复测；勿用改样式的方式提速 |
 | 全盘读写表单缩在右上 | Aqua 的 `QFormLayout` 默认；见 CHANGELOG「全盘读写页 macOS 表单贴右」 |
@@ -322,7 +326,11 @@ git diff --stat macos...origin/main -- app/ docs/MAC_CLIENT.md backend/api/app/m
 
 摘补丁时保留 `cpu_arch()` / `mac_sku()` / `stable-legacy`。高冲突：[`app/platform_paths.py`](../app/platform_paths.py)（已同时有 SKU API 与 `ensure_workspace_layout`，2026-08-27 吸收 `a42a5fd` 工作区）、[`app/main.py`](../app/main.py)（Legacy + 工作区迁移 vs 主线 U3/营销站）。
 
-对比后在 [`TRACKING.md`](TRACKING.md) 追加日期条目：**主线提交哈希、是否触及苹果路径、是否已吸收**。未吸收则保持 `macos` 独立。已吸收：工作区切换。未吸收：营销站整包。
+对比后在 [`TRACKING.md`](TRACKING.md) 追加日期条目：**主线提交哈希、是否触及苹果路径、是否已吸收**。未吸收则保持 `macos` 独立。已吸收：工作区切换（`a42a5fd`）、好友/消息/通知/SSE + `gpt_probe` + `worker`（`3eb7d2c`，2026-12-14）。未吸收：营销站整包。
+
+**逐 hunk 重放法（2026-12-14，`3eb7d2c` 实践）**：`app/main.py` 冲突多时，不要在三方合并的几十处冲突里挑，而是**以主线版本为基底**，再把 `git diff origin/main...origin/macos -- app/main.py` 拆成单 hunk 逐个 `git apply --3way`。干净的自动落盘，冲突的逐个手工审。好处是每处 Mac 逻辑都必须被有意识地重新放回，不会被「取 theirs」整段丢掉。
+
+合并后**必须实际启动 `.app`**：`compileall` 和符号审计抓不到运行时才解析的名字（本轮 `attach_bubble_filter` 未导入即属此类）。`tools/verify_*.py` 的失败要先在主线对照 worktree 里跑同一脚本，才能区分本轮回归与主线既有失败。
 
 ### 10.2 合回 `main` 的门（阶段 B，满足后再开任务；本文不执行 merge）
 
@@ -349,7 +357,7 @@ git diff --stat macos...origin/main -- app/ docs/MAC_CLIENT.md backend/api/app/m
 | 本文 §10 | 过渡 `macos`、SKU 矩阵、吸收节奏、合 `main` 门、禁止项 |
 | [`README.md`](../README.md) | 环境与打包入口；开发请在 `macos` 分支 |
 | [`PROJECT_STRUCTURE.md`](PROJECT_STRUCTURE.md) | 目录树 |
-| [`REQUIREMENTS_CHANGES.md`](REQUIREMENTS_CHANGES.md) | RC-2026-08-13-02 / RC-2026-08-16-01 / RC-2026-08-18-01 / RC-2026-08-27-01 / RC-2026-08-31-01 / RC-2026-09-03-01 |
+| [`REQUIREMENTS_CHANGES.md`](REQUIREMENTS_CHANGES.md) | RC-2026-08-13-02 / RC-2026-08-16-01 / RC-2026-08-18-01 / RC-2026-08-27-01 / RC-2026-08-31-01 / RC-2026-09-03-01 / RC-2026-11-20-01 / RC-2026-11-20-02 |
 | [`TRACKING.md`](TRACKING.md) / [`CHANGELOG.md`](CHANGELOG.md) | 追踪与发版摘要 |
 | [`RELEASE_PROCESS.md`](RELEASE_PROCESS.md) / [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) | 双平台发版 |
 | [`DESKTOP_ADDONS.md`](DESKTOP_ADDONS.md) / [`GL3224_INTEGRATION.md`](GL3224_INTEGRATION.md) / [`MIPI_TESTER_ADDON.md`](MIPI_TESTER_ADDON.md) | Windows 拓展；Mac 禁用说明回链本文 |

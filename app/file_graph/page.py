@@ -131,6 +131,7 @@ class FileGraphBridge(QObject):
         on_scan_done: Optional[Callable[[], None]] = None,
         reload_ui_fn: Optional[Callable[[], None]] = None,
         cloud_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+        share_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
@@ -139,6 +140,7 @@ class FileGraphBridge(QObject):
         self._on_scan_done = on_scan_done
         self._reload_ui_fn = reload_ui_fn
         self._cloud_ops_fn = cloud_ops_fn
+        self._share_ops_fn = share_ops_fn
         self._scanner = ScanController(self)
         self._scan_result: Optional[Dict[str, Any]] = None
         self._scan_error: Optional[str] = None
@@ -339,6 +341,21 @@ class FileGraphBridge(QObject):
         except Exception as e:
             return _err(e)
 
+    @Slot(str, result=str)
+    def openExternalUrl(self, url: str) -> str:  # noqa: N802
+        """用系统默认浏览器打开分享链接（分享弹层的「浏览器打开」按钮）。"""
+        try:
+            from PySide6 import QtCore as _QtCore
+            from PySide6 import QtGui as _QtGui
+
+            target = str(url or "").strip()
+            if not target.lower().startswith(("http://", "https://")):
+                return _err("url_not_allowed")
+            _QtGui.QDesktopServices.openUrl(_QtCore.QUrl(target))
+            return _ok({"opened": True})
+        except Exception as e:
+            return _err(e)
+
     @Slot(str, str, result=str)
     def cloudAction(self, action: str, payload_json: str = "{}") -> str:  # noqa: N802
         """Host-side cloud sync actions (upload/restore/quota)."""
@@ -352,6 +369,32 @@ class FileGraphBridge(QObject):
             if not isinstance(payload, dict):
                 payload = {}
             result = self._cloud_ops_fn(str(action or ""), payload)
+            if isinstance(result, str):
+                return result
+            return _ok(result)
+        except Exception as e:
+            return _err(e)
+
+    @Slot(str, str, result=str)
+    def shareAction(self, action: str, payload_json: str = "{}") -> str:  # noqa: N802
+        """分享能力统一入口。
+
+        ``action``：
+        - ``friends``：列出可选好友，供弹层选择；
+        - ``send``：把 file/entity 通过 peer 消息发给好友；
+        - ``create_link``：生成公开分享链接（有效期/密码/次数）；
+        - ``list_links`` / ``revoke_link``：管理已生成的链接。
+        """
+        try:
+            if not self._share_ops_fn:
+                return _err("share_unavailable")
+            try:
+                payload = json.loads(payload_json or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            result = self._share_ops_fn(str(action or ""), payload)
             if isinstance(result, str):
                 return result
             return _ok(result)
@@ -412,12 +455,14 @@ class FileGraphPage(QWidget):
         parent: Optional[QWidget] = None,
         lang_zh: bool = True,
         cloud_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+        share_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
         self._roots_fn = roots_fn
         self._lang_zh = lang_zh
         self._cloud_ops_fn = cloud_ops_fn
+        self._share_ops_fn = share_ops_fn
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -455,6 +500,7 @@ class FileGraphPage(QWidget):
             pick_files_fn=self._pick_files,
             reload_ui_fn=lambda: self._load(force=True),
             cloud_ops_fn=cloud_ops_fn,
+            share_ops_fn=share_ops_fn,
         )
         self._channel = QWebChannel(self._view.page())
         self._channel.registerObject("fileGraphHost", self._bridge)
@@ -554,6 +600,7 @@ def build_file_graph_page(
     lang_zh: bool,
     parent: Optional[QWidget] = None,
     cloud_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+    share_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
 ) -> FileGraphPage:
     return FileGraphPage(
         store,
@@ -561,4 +608,5 @@ def build_file_graph_page(
         parent=parent,
         lang_zh=lang_zh,
         cloud_ops_fn=cloud_ops_fn,
+        share_ops_fn=share_ops_fn,
     )

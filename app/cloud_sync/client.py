@@ -157,6 +157,11 @@ class CloudSyncClient:
         """Soft-delete into recycle bin (default 30 days)."""
         return self._call("DELETE", f"/user/cloud/vault/{ref_id}", None, timeout=30)
 
+    def copy_from_share(self, ref_id: str = "", entity_id: str = "") -> Dict[str, Any]:
+        """把好友分享的对象复制进自己的云盘（服务端复制，客户端零流量）。"""
+        payload = {"ref_id": ref_id or "", "entity_id": entity_id or ""}
+        return self._call("POST", "/user/cloud/vault/copy-from-share", payload, timeout=120)
+
     def list_trash(self, entity_id: str = "") -> Dict[str, Any]:
         q = f"?entity_id={urllib.parse.quote(entity_id)}" if entity_id else ""
         return self._call("GET", f"/user/cloud/vault/trash{q}", None, timeout=30)

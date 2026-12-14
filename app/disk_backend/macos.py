@@ -238,3 +238,53 @@ def prepare_for_write(disk: Union[DiskInfo, int], *, bsd_name: str = "") -> Tupl
 
 def disk_display_label(disk: DiskInfo) -> str:
     return disk.bsd_name or f"disk{disk.number}"
+
+
+def hide_drive_letters(disk: Union[DiskInfo, int]) -> Tuple[bool, str, List[str]]:
+    """macOS has no drive letters; volumes are unmounted by prepare_for_write instead."""
+    del disk
+    return True, "not applicable on macOS", []
+
+
+def restore_drive_letters(disk: Union[DiskInfo, int], letters: List[str]) -> Tuple[bool, str]:
+    del disk, letters
+    return True, "not applicable on macOS"
+
+
+def is_admin() -> bool:
+    return True
+
+
+def list_partition_letters(disk_number: int) -> List[Tuple[int, str]]:
+    del disk_number
+    return []
+
+
+def hide_all_drive_letters(disk: Union[DiskInfo, int]) -> Tuple[bool, str, List[Tuple[int, str]]]:
+    del disk
+    return True, "not applicable on macOS", []
+
+
+def partition_counts() -> Dict[int, int]:
+    return {}
+
+
+def disconnect_disk(disk: Union[DiskInfo, int]) -> Tuple[bool, str]:
+    """Eject one disk so it can be unplugged without losing cached writes."""
+    if isinstance(disk, DiskInfo):
+        bsd = (disk.bsd_name or f"disk{disk.number}").strip()
+    else:
+        bsd = f"disk{int(disk)}"
+    try:
+        r = subprocess.run(
+            ["diskutil", "eject", bsd],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as e:
+        return False, str(e)
+    if r.returncode != 0:
+        detail = ((r.stderr or "") + " " + (r.stdout or "")).strip()
+        return False, detail or f"exit={r.returncode}"
+    return True, "ejected"

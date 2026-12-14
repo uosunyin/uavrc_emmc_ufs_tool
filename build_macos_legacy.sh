@@ -138,7 +138,7 @@ if [[ -n "$IDENTITY" ]]; then
   codesign --verify --deep --strict "$APP_PATH"
 else
   echo "WARN: UAVRC_CODESIGN_IDENTITY unset — ad-hoc sign for local test only."
-  codesign --force --deep --sign - "$APP_PATH" || true
+  codesign --force --deep --entitlements "$ENTITLEMENTS" --sign - "$APP_PATH" || true
 fi
 
 sleep 2

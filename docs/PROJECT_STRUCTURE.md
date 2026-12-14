@@ -16,7 +16,7 @@ EMMC.DESIGN/
 │  │  └─ web/               # vis-network 离线前端（打包进 onedir/_internal）
 │  ├─ cloud_sync/           # 用户云同步：档案推拉 + vault 客户端 + 文件管理/回收站
 │  ├─ web_platform/         # 应用管理内嵌浏览器
-│  └─ ui/                   # 主题 / 图标 / 提示 / 启动页 splash + boot 流水线
+│  └─ ui/                   # 主题 / 图标 / 提示 / 启动页 splash + boot；busy_cursor（macOS 15 WaitCursor）
 ├─ dash/                    # 运营管理后台前端（dash.uavrc.uosun.cn，React+TS+AntD5）
 │  ├─ src/api/              # API client（Bearer + 统一信封）
 │  ├─ src/auth/             # 管理员登录（邮箱 OTP / 口令）
@@ -52,7 +52,7 @@ EMMC.DESIGN/
 - `app/file_graph`：设备中心文件关联（元数据在 `{USER_DATA_DIR}/config/file_graph.db`，不替代 workspace 落盘）。维护说明：[`docs/FILE_GRAPH.md`](FILE_GRAPH.md)。
 - `app/cloud_sync`：登录后档案/文件 vault 同步与文件管理对话框（私有桶 `uavrc-user-space`；见 RC-2026-08-09-02/03）。
 - `app/web_platform`：内嵌 WebView 应用管理（商店同步、安装、宿主桥接、卡密购买）。商店全链路维护入口：[`docs/WEB_STORE_MAINTENANCE.md`](WEB_STORE_MAINTENANCE.md)。桌面 UI 规范：[`docs/DESKTOP_UI_SPEC.md`](DESKTOP_UI_SPEC.md)。
-- `app/ui/theme.py` + `app/ui/app.qss`：桌面主题与商店广场 objectName；`splash.py` / `boot.py`：启动页与启动流水线。
+- `app/ui/theme.py` + `app/ui/app.qss`：桌面主题与商店广场 objectName；`splash.py` / `boot.py`：启动页与启动流水线；`busy_cursor.py`：macOS 15 WaitCursor 闸门。
 - `dash`：独立静态站点，只托管前端，跨域直连 `uavrc.uosun.cn/api`；产物 `dash/dist` 由 `tools/sync_dash_dist.py` 发布（见 `dash/DEPLOY.md`）。
 - `landingpage`：宣传站静态页与下载元数据；部署见 `landingpage/DEPLOY.md`，**每次线上同步台账与已知坑**见 [`landingpage/MAINTENANCE.md`](../landingpage/MAINTENANCE.md)。
 - `docs`：版本发布时必须同步更新。

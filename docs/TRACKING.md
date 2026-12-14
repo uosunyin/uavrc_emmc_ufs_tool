@@ -6,6 +6,54 @@
 
 ---
 
+## 2026-12-14 — 吸收主线 v1.2.27（好友 / 消息 / 通知 / SSE / GPT 探测）
+
+### 背景 / 目标
+`origin/main` 推进到 `3eb7d2c`（v1.2.27），带来好友页、消息页、聊天组件、通知、SSE 客户端、`gpt_probe`、`worker`、文件图谱与主题更新。要求在不破坏 Mac 专属接线的前提下吸收进 `macos`，并重打三套包。
+
+### 已落地
+- **禁止整包 merge**：按 [`MAC_CLIENT.md`](MAC_CLIENT.md) §10 白名单逐文件 `git diff origin/macos...origin/main -- <path> | git apply --3way`，每个单元一次提交。
+- **`app/main.py` 采用「以主线为基底 + 逐 hunk 重放 Mac 独有改动」**：主线版本作底，再逐个应用 `origin/main...origin/macos` 的 32 个 hunk（16 个干净落盘），其余手工审。这样每处 Mac 逻辑都重新过一遍眼，而不是在 26 处冲突里挑。
+- 保留的 Mac 专属：`UAVRC_DISK_HELPER` 早退（Qt 初始化前）、`ui.busy_cursor` 闸门、`macos_webengine` 环境准备、`stable-legacy` 通道与锁定提示、DMG 拖拽安装指引、`quit_after=not is_macos()`、工作区根目录迁移、`_run_gpt_tool_inline` 的 helper 路由。
+- 吸收主线：好友/消息/通知页面接线、`gpt_probe`、`worker`、`attach_bubble_filter` 气泡提示。
+
+### 本轮抓到的回归
+1. `_exec_cmd_with_progress` 在 darwin 上把所有命令都当作 gpt_tool 参数送进内联运行器 → 非 gpt 命令退出码与输出丢失。改为 `_is_gpt_tool_cmd(cmd)` 判定。由 `tools/verify_task_queue.py` 抓出（主线同一提交通过）。
+2. `main()` 调用 `attach_bubble_filter` 未导入 → 冻结包启动 `NameError`。由启动实测抓出，非静态检查能发现。
+3. `ui/friends_page.py` 缺 `import os`（发送文件路径）→ 主线自身缺陷，一并修。
+
+### 教训
+- `compileall` 与符号审计都抓不到「名字在运行时才解析」的问题；**必须实际启动 .app** 再判定。
+- 合并后先跑 `tools/verify_*.py` 并与主线对照 worktree 的同一脚本结果比较，才能区分「本轮回归」与「主线既有失败」。
+
+### 涉及位置
+`app/main.py`、`app/platform_paths.py`、`app/disk_backend/macos.py`、`app/ui/*`、`app/gpt_probe.py`、`app/worker.py`、`packaging/uavrc_desktop_macos.spec`、`assets/sounds/`、`tools/verify_*.py`
+
+---
+
+## 2026-11-20 — macOS 15 分析 GPT Errno 1
+
+### 背景 / 目标
+1.2.26 闪退修复后，本机点分析弹出 `gpt_tool list failed (inline)`，`PermissionError: [Errno 1] … /dev/rdisk2`。helper 已是 root。
+
+### 已落地
+- 读卡器 `disk2s23` FSKit 挂载 `/Volumes/Untitled` 时整盘 rdisk 返回 EPERM。
+- helper 跑 `gpt_tool` 前 `unmountDisk`；`open_raw_device` 回退 `/dev/diskN` / `authopen`。版本 **1.2.27**。见 RC-2026-11-20-02。
+
+---
+
+## 2026-11-20 — macOS 15 点分析按钮 SIGSEGV
+
+### 背景 / 目标
+本机升到 macOS 15.8.2 后，1.2.25 打包应用点按钮闪退。三次诊断均为 `setOverrideCursor(WaitCursor)` → `QImage::toCGImage` → `CGImageCreate`。
+
+### 已落地
+- `app/ui/busy_cursor.py`：darwin 上将 Wait/Busy 换成系统 ArrowCursor（pixmap 光标在 Sequoia 上均会崩）。
+- `main()` 创建 `QApplication` 后安装闸门。
+- 文档：[`MAC_CLIENT.md`](MAC_CLIENT.md) §8、RC-2026-11-20-01。版本 **1.2.26**。
+
+---
+
 ## 2026-09-05 — GitHub 镜像清史（不含后台与宣传站）
 
 ### 背景 / 目标
@@ -62,6 +110,7 @@ eMMC 烧录器能枚举，GPT 分析 `PermissionError: /dev/rdiskN`。helper 模
 | 日期 | 主线尖端哈希 | 触及 app/ 或更新 API？ | 已吸收？ | 备注 |
 |------|----------------|------------------------|----------|------|
 | 2026-08-27 | `a42a5fd` | 是（工作区） | 是（手工，未整包 merge） | 未吸收 appsite/U3 免确认 |
+| 2026-12-14 | `3eb7d2c` | 是（好友/消息/通知/SSE、`gpt_probe`、`worker`、文件图谱、主题） | 是（手工，未整包 merge） | 未吸收 appsite/appspa/android；见上条 2026-12-14 记录 |
 | （下次 fetch） | | | 否 | 按 §10.1 填 |
 
 ---

@@ -94,7 +94,24 @@ def _parse_done(msg: Dict[str, Any]) -> Tuple[int, str]:
     """Parse a helper completion message without turning success 0 into 1."""
     raw_rc = msg.get("rc")
     rc = int(raw_rc) if raw_rc is not None else 1
-    return rc, str(msg.get("stderr") or "")
+    return rc, annotate_disk_oserror(str(msg.get("stderr") or ""))
+
+
+def annotate_disk_oserror(stderr: str) -> str:
+    """Explain Sequoia EPERM on /dev/rdisk after POSIX root is already granted."""
+    text = str(stderr or "")
+    if sys.platform != "darwin":
+        return text
+    low = text.lower()
+    if "errno 1" not in low and "operation not permitted" not in low:
+        return text
+    hint = (
+        "macOS 拒绝打开该存储设备（Errno 1 Operation not permitted）。"
+        "管理员授权已经成功，但仍可能是：1) 分区仍挂在访达（请推出后重试）；"
+        "2) 未授予「完全磁盘访问」。系统设置 → 隐私与安全性 → 完全磁盘访问，"
+        "加入「UAVRC EMMC UFS Tool」后退出并重开应用。\n\n"
+    )
+    return hint + text if hint not in text else text
 
 
 def gpt_args_need_priv(args: List[str]) -> bool:

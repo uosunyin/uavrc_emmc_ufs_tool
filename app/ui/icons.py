@@ -101,6 +101,147 @@ def nav_icon(key: str, *, selected: bool = False, size: int = 22) -> QtGui.QIcon
             f'<path d="M9.4 10.2 L7 8.4 M14.6 10.3 L17 8.6 M9.6 13.8 L7.6 16 M14.4 13.7 L16.6 15.8" '
             f'fill="none" stroke="{sat}" stroke-width="{sw}" stroke-linecap="round"/>'
         )
+    elif key == "hex":
+        # Hex viewer: bracketed byte grid
+        body = (
+            f'<rect x="3.5" y="5" width="17" height="14" rx="2" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M7 9.5 L5.6 12 L7 14.5 M11 9.5 L9.6 12 L11 14.5" fill="none" stroke="{secondary}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<path d="M14 9.5 H17.5 M14 12 H17.5 M14 14.5 H16.4" fill="none" stroke="{secondary}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "bell":
+        # Bell only — 未读红点由顶栏 _msg_unread_label 承担。
+        # 以前 SVG 里画死了一颗红点，未读为 0 时铃铛也一直「有提示」。
+        body = (
+            f'<path d="M6 16.5 V11 a6 6 0 0 1 12 0 V16.5 L20 18.5 H4 Z" fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+            f'<path d="M10 21 a2 2 0 0 0 4 0" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "friends":
+        # Two people (front figure + shoulder) — 左导航「好友」，造型对应产品原型 Icons.tsx
+        body = (
+            f'<circle cx="9" cy="8.2" r="3.3" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M3.2 19.6 a5.8 5.8 0 0 1 11.6 0" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+            f'<circle cx="17.2" cy="9.2" r="2.3" fill="none" stroke="{secondary}" stroke-width="{sw}"/>'
+            f'<path d="M16.2 14.6 a4.6 4.6 0 0 1 4.6 4.4" fill="none" stroke="{secondary}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "messages":
+        # 兼容旧调用点：样式与 bell 相同（红点同样交给宿主层）
+        body = (
+            f'<path d="M6 16.5 V11 a6 6 0 0 1 12 0 V16.5 L20 18.5 H4 Z" fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+            f'<path d="M10 21 a2 2 0 0 0 4 0" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "chat_bubble":
+        # Rounded chat bubble with tail at bottom-left
+        body = (
+            f'<path d="M5 6.5 a2.5 2.5 0 0 1 2.5-2.5 h9 a2.5 2.5 0 0 1 2.5 2.5 V14 a2.5 2.5 0 0 1 -2.5 2.5 H10 L7 19.5 V16.5 H7.5 a2.5 2.5 0 0 1 -2.5 -2.5 Z" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+        )
+    elif key == "file_attachment":
+        # Paperclip icon
+        body = (
+            f'<path d="M16.5 6.5 L9 14 a2.5 2.5 0 0 0 3.5 3.5 L19.5 10.5 a5 5 0 0 0 -7 -7 L5.5 10.5 a7.5 7.5 0 0 0 10.5 10.5 L19 18" '
+            f'fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+    elif key == "add_friend":
+        # Person + plus
+        body = (
+            f'<circle cx="9" cy="8" r="3" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M3.5 18 c0-3 2.5-5 5.5-5 s5.5 2 5.5 5" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+            f'<path d="M17 9.5 V15 M13.7 12.25 H20.3" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "share":
+        # Share: three nodes linked by two strokes (右上箭头形态)
+        body = (
+            f'<circle cx="17.5" cy="5.8" r="2.6" fill="none" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<circle cx="6.5" cy="12" r="2.6" fill="none" stroke="{secondary}" stroke-width="{sw}"/>'
+            f'<circle cx="17.5" cy="18.2" r="2.6" fill="none" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M8.9 10.7 L15.1 7.1 M8.9 13.3 L15.1 16.9" fill="none" stroke="{secondary}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "copy":
+        # Two stacked rounded rects
+        body = (
+            f'<rect x="8.5" y="8" width="10.5" height="12" rx="2" fill="none" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M5.5 16 V6 a2 2 0 0 1 2-2 H15" fill="none" stroke="{secondary}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "download":
+        # Tray + down arrow
+        body = (
+            f'<path d="M12 4 V14.5" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+            f'<path d="M8.4 11.2 L12 14.8 L15.6 11.2" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<path d="M4.5 17.5 V19 a1.5 1.5 0 0 0 1.5 1.5 H18 a1.5 1.5 0 0 0 1.5-1.5 V17.5" fill="none" stroke="{secondary}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "more":
+        # 3 horizontal dots
+        body = (
+            f'<circle cx="6" cy="12" r="1.6" fill="{secondary}"/>'
+            f'<circle cx="12" cy="12" r="1.6" fill="{secondary}"/>'
+            f'<circle cx="18" cy="12" r="1.6" fill="{secondary}"/>'
+        )
+    elif key == "refresh":
+        # Circular arrow (reload)
+        body = (
+            f'<path d="M20 12 a8 8 0 1 1 -2.6 -5.9" fill="none" stroke="{stroke}" '
+            f'stroke-width="{sw}" stroke-linecap="round"/>'
+            f'<path d="M20.2 4.2 V9.4 H15" fill="none" stroke="{stroke}" '
+            f'stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+    elif key == "folder":
+        # Folder outline
+        body = (
+            f'<path d="M3.5 7.5 a1.8 1.8 0 0 1 1.8 -1.8 H9.4 L11.4 8 H18.7 '
+            f'a1.8 1.8 0 0 1 1.8 1.8 V17 a1.8 1.8 0 0 1 -1.8 1.8 H5.3 '
+            f'A1.8 1.8 0 0 1 3.5 17 Z" fill="{fill}" stroke="{stroke}" '
+            f'stroke-width="{sw}" stroke-linejoin="round"/>'
+        )
+    elif key == "trash":
+        # Trash can
+        body = (
+            f'<path d="M4.5 7 H19.5" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+            f'<path d="M9.5 7 V5.2 a1.2 1.2 0 0 1 1.2 -1.2 h2.6 a1.2 1.2 0 0 1 1.2 1.2 V7" '
+            f'fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+            f'<path d="M6.4 7 L7.3 18.4 a1.8 1.8 0 0 0 1.8 1.6 h5.8 a1.8 1.8 0 0 0 1.8 -1.6 '
+            f'L17.6 7" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+            f'<path d="M10.2 10.6 V16.6 M13.8 10.6 V16.6" fill="none" stroke="{secondary}" '
+            f'stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "delete":
+        # 兼容旧调用点：删除复用垃圾桶造型
+        body = (
+            f'<path d="M4.5 7 H19.5" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+            f'<path d="M9.5 7 V5.2 a1.2 1.2 0 0 1 1.2 -1.2 h2.6 a1.2 1.2 0 0 1 1.2 1.2 V7" '
+            f'fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+            f'<path d="M6.4 7 L7.3 18.4 a1.8 1.8 0 0 0 1.8 1.6 h5.8 a1.8 1.8 0 0 0 1.8 -1.6 '
+            f'L17.6 7" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+            f'<path d="M10.2 10.6 V16.6 M13.8 10.6 V16.6" fill="none" stroke="{secondary}" '
+            f'stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "cloud":
+        # Cloud outline
+        body = (
+            f'<path d="M7.2 18.5 a3.9 3.9 0 0 1 -0.4 -7.8 a5.1 5.1 0 0 1 9.9 -1.1 '
+            f'a3.6 3.6 0 0 1 0.7 8.9 Z" fill="{fill}" stroke="{stroke}" '
+            f'stroke-width="{sw}" stroke-linejoin="round"/>'
+        )
+    elif key == "close":
+        body = (
+            f'<path d="M6.5 6.5 L17.5 17.5 M17.5 6.5 L6.5 17.5" '
+            f'fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "search":
+        body = (
+            f'<circle cx="11" cy="11" r="6" fill="none" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M16 16 L20 20" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "avatar":
+        # Generic user avatar
+        body = (
+            f'<circle cx="12" cy="9" r="3.5" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
+            f'<path d="M5 19 c0-3.5 3.2-6 7-6 s7 2.5 7 6" fill="none" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+        )
+    elif key == "send":
+        # Paper plane
+        body = (
+            f'<path d="M3 12 L21 4 L17 21 L11 14 L4 13 Z" fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+        )
     else:
         body = f'<rect x="4" y="4" width="16" height="16" rx="2" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
 
@@ -433,6 +574,7 @@ def disk_picker_chevron_icon(size: int = 18) -> QtGui.QIcon:
 
 
 def nav_toggle_icon(points_left: bool, pixel_size: int = 18, stroke_hex: str = "#1F2937") -> QtGui.QIcon:
+    """主导航折叠按钮箭头。"""
     if points_left:
         path_d = "M14.2 6.2 L9.8 12 L14.2 17.8"
     else:
@@ -444,3 +586,30 @@ def nav_toggle_icon(points_left: bool, pixel_size: int = 18, stroke_hex: str = "
         f"</svg>"
     )
     return icon_from_svg(svg, pixel_size)
+
+
+def trash_icon(*, size: int = 16, stroke_hex: str = "#6B7280") -> QtGui.QIcon:
+    """垃圾桶：日志「清空」图标按钮（与页签同一行，不占文字宽度）。"""
+    sw = "1.7"
+    body = (
+        f'<path d="M5 7.5 H19" fill="none" stroke="{stroke_hex}" stroke-width="{sw}" stroke-linecap="round"/>'
+        f'<path d="M9.5 7.5 V5.4 H14.5 V7.5" fill="none" stroke="{stroke_hex}" '
+        f'stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+        f'<path d="M6.8 7.5 L7.7 18.6 A1.4 1.4 0 0 0 9.1 19.9 H14.9 '
+        f'A1.4 1.4 0 0 0 16.3 18.6 L17.2 7.5" fill="none" stroke="{stroke_hex}" '
+        f'stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>'
+        f'<path d="M10.5 10.8 V16.4 M13.5 10.8 V16.4" fill="none" stroke="{stroke_hex}" '
+        f'stroke-width="{sw}" stroke-linecap="round"/>'
+    )
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>'
+    return icon_from_svg(svg, size)
+
+
+def task_stop_icon(*, size: int = 12, stroke_hex: str = "#9CA3AF") -> QtGui.QIcon:
+    """任务行尾部的「停止」方块（原型用实心小方块，禁用时淡出）。"""
+    body = (
+        f'<rect x="6.5" y="6.5" width="11" height="11" rx="2.6" '
+        f'fill="none" stroke="{stroke_hex}" stroke-width="1.7"/>'
+    )
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>'
+    return icon_from_svg(svg, size)

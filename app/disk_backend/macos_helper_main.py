@@ -194,6 +194,27 @@ def safe_bsd_name(bsd: str) -> str:
     return name
 
 
+def _unmount_disk(bsd: str) -> str:
+    """Unmount slices so Sequoia FSKit volumes do not EPERM whole-disk open."""
+    name = safe_bsd_name(bsd)
+    last = ""
+    for force in (False, True):
+        argv = ["diskutil", "unmountDisk"]
+        if force:
+            argv.append("force")
+        argv.append(name)
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        except Exception as e:
+            return f"unmount {name} failed: {e}"
+        detail = ((r.stdout or "") + " " + (r.stderr or "")).strip()
+        last = detail or f"exit={r.returncode}"
+        low = last.lower()
+        if r.returncode == 0 or "not mounted" in low or "was already" in low:
+            return last or f"unmounted {name}"
+    return last or f"unmount {name} failed"
+
+
 def assert_external_disk(bsd: str) -> None:
     name = safe_bsd_name(bsd)
     try:
@@ -413,6 +434,14 @@ class _HelperServer:
             safe = safe_device_path(device)
             bsd = os.path.basename(safe).lstrip("r")
             assert_external_disk(bsd)
+            try:
+                detail = _unmount_disk(bsd)
+                _send(conn, {"t": "line", "s": f"unmount {bsd}: {detail}"})
+            except Exception as e:
+                try:
+                    _send(conn, {"t": "line", "s": f"unmount {bsd} skipped: {e}"})
+                except Exception:
+                    pass
         elif "--image" not in args:
             raise HelperError("run_gpt requires --disk, --device, or --image")
         combined = list(chown_paths) + output_paths_from_gpt_args(args)

@@ -232,3 +232,33 @@ def preferred_scanned_disk_index(disks: List[DiskInfo]) -> int:
     pool = with_cap or branded
     pool.sort(key=lambda t: (-int(t[1].size_bytes or 0), int(t[1].number), t[0]))
     return pool[0][0]
+
+
+def preferred_burner_disk_index(disks: List[DiskInfo], gpt_ready: Dict[int, bool]) -> int:
+    """热插拔后自动选中的磁盘下标；-1 表示没有可用磁盘。
+
+    排序意图（越靠前越优先）：
+    1. **有可用 GPT**：烧录器插上的若是有分区表的盘，它才是能直接干活的目标；
+    2. 品牌盘（U3 / ISP PLUS）先于普通 U 盘；
+    3. 有容量先于容量为 0（未就绪的读卡器常报 0）；
+    4. 容量大的先于容量小的，再按盘号稳定排序。
+
+    ``gpt_ready`` 以磁盘号为键；缺省视为「未知」，只排在「确定没有 GPT」之前。
+    """
+    if not disks:
+        return -1
+
+    def _rank(t: Tuple[int, DiskInfo]):
+        i, d = t
+        state = gpt_ready.get(int(d.number))
+        gpt_key = 0 if state is True else (1 if state is None else 2)
+        return (
+            gpt_key,
+            0 if d.is_branded_reader() else 1,
+            0 if int(getattr(d, "size_bytes", 0) or 0) > 0 else 1,
+            -int(d.size_bytes or 0),
+            int(d.number),
+            i,
+        )
+
+    return min(enumerate(disks), key=_rank)[0]

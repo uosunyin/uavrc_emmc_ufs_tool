@@ -77,20 +77,28 @@
     "en": "Export the selected partition to a file (license required)."
   },
   "btn_dump_batch": {
-    "zh": "将勾选的多个分区批量导出为文件（需授权）。",
-    "en": "Batch-export checked partitions to files (license required)."
+    "zh": "将勾选分区批量导出。若目标文件已是写入文件：未勾备份则跳过，勾了备份则改写到备份目录（需授权）。",
+    "en": "Batch-export checked partitions. If the target is a write file: skip unless Backup is checked (then dump to the backup folder). License required."
   },
   "btn_backup_write": {
     "zh": "先备份目标分区再写入新数据，降低误写风险（需授权，危险操作）。",
     "en": "Backup the target partition, then write new data (license required; destructive)."
   },
   "btn_batch_write": {
-    "zh": "对勾选分区批量写入对应文件（需授权，危险操作）。",
-    "en": "Batch-write files into checked partitions (license required; destructive)."
+    "zh": "对勾选分区批量写入对应文件。可统一不备份，或仅备份表格中勾选的分区（需授权，危险操作）。",
+    "en": "Batch-write files into checked partitions. Skip all backups, or backup only rows checked in the Backup column (license required; destructive)."
+  },
+  "btn_erase": {
+    "zh": "擦除当前选中分区的全部内容（默认填 0x00，不改 GPT 表项）。名为 gpt 的分区禁止删除（需授权，危险操作）。",
+    "en": "Erase the selected partition contents (fill 0x00; GPT entry stays). The gpt partition cannot be erased (license required; destructive)."
+  },
+  "btn_erase_batch": {
+    "zh": "擦除勾选分区的全部内容（可统一填 0x00/0xFF）。名为 gpt 的分区会自动跳过（需授权，危险操作）。",
+    "en": "Erase checked partitions (fill 0x00/0xFF). The gpt partition is always skipped (license required; destructive)."
   },
   "btn_part_more": {
-    "zh": "更多分区辅助操作：全选/反选/清空勾选、从备份恢复。",
-    "en": "More partition helpers: select all/invert/clear, restore from backup."
+    "zh": "更多分区辅助操作：全选/反选/清空勾选、全部备份/全部不备份、从备份恢复。",
+    "en": "More partition helpers: select all/invert/clear, backup all/none, restore from backup."
   },
   "act_check_all": {
     "zh": "勾选列表中的全部分区。",
@@ -103,6 +111,14 @@
   "act_check_clear": {
     "zh": "清除全部分区勾选。",
     "en": "Clear all partition checks."
+  },
+  "act_backup_all": {
+    "zh": "勾选表格中全部分区的「备份」列，批量写入时会先备份这些分区。",
+    "en": "Check Backup for every partition so batch write dumps them first."
+  },
+  "act_backup_none": {
+    "zh": "取消全部分区的「备份」勾选，批量读写时不再写前备份。",
+    "en": "Uncheck Backup on all rows so batch read/write skips pre-write dumps."
   },
   "act_restore_backup": {
     "zh": "从本地备份目录选择备份并恢复到分区（危险操作）。",
@@ -228,6 +244,18 @@
     "zh": "选择软件更新通道（正式 / 内测等）。",
     "en": "Choose the software update channel (stable / staging, etc.)."
   },
+  "settings_backend_base_url": {
+    "zh": "后端通讯地址（含 /api）。每次通讯成功后会自动记住，可在「最近可用通道」里一键切回。",
+    "en": "Backend base URL (including /api). Remembered after each successful call; switch back from Recent working channels."
+  },
+  "settings_backend_probe": {
+    "zh": "立即请求 /health 检查该地址是否可达，并显示往返耗时。",
+    "en": "Call /health now to check reachability and show round-trip latency."
+  },
+  "settings_backend_recent": {
+    "zh": "历史上探测通过的地址，按最近成功时间排序；选中即填入地址框。",
+    "en": "Addresses that passed a probe, newest first; picking one fills the URL field."
+  },
   "settings_cb_eta": {
     "zh": "传输进度预计剩余时间是否做平滑计算。",
     "en": "Smooth the transfer ETA calculation."
@@ -251,6 +279,14 @@
   "settings_cb_auto_probe_emmc_u3": {
     "zh": "后台定时刷新 EMMC U3 PLUS 菜单就绪状态。关闭后仍可在打开菜单/对话框时更新。",
     "en": "Periodically refresh EMMC U3 PLUS menu readiness. When off, still updates on menu/dialog open."
+  },
+  "settings_cb_notify_sound": {
+    "zh": "窗口最小化或不在前台时播放提示音：收到消息与任务结束各有不同音色。",
+    "en": "Play a sound while minimized or in the background: messages and task completion use different tones."
+  },
+  "settings_cb_notify_flash": {
+    "zh": "窗口最小化或不在前台时让任务栏图标闪烁，回到窗口后停止。",
+    "en": "Flash the taskbar icon while minimized or in the background; stops when you return to the window."
   },
   "settings_btn_export": {
     "zh": "把当前设置导出为 JSON 文件，便于备份或迁移。",
@@ -383,5 +419,41 @@
   "apps_store_search": {
     "zh": "按名称或 app_id 筛选商店应用。",
     "en": "Filter store apps by title or app_id."
+  },
+  "btn_log_clear": {
+    "zh": "清空日志内容。任务队列的执行记录不会被清除。",
+    "en": "Clear the log contents. Task-queue history is kept."
+  },
+  "btn_messages": {
+    "zh": "消息提醒：点击查看系统通知、好友请求和未读会话。",
+    "en": "Notifications: open system notices, friend requests, and unread chats."
+  },
+  "nav_friends": {
+    "zh": "好友：左栏好友列表、中间聊天、右栏好友详情；右上可切到云端数据。",
+    "en": "Friends: friend list on the left, chat in the middle, details on the right; switch to cloud data at top right."
+  },
+  "drawer_tab_notices": {
+    "zh": "系统通知：来自服务端或管理员的提醒。",
+    "en": "System notices from server or admins."
+  },
+  "drawer_tab_requests": {
+    "zh": "好友请求：等待你接受或拒绝的邀请。",
+    "en": "Pending friend requests waiting for your action."
+  },
+  "drawer_tab_unread": {
+    "zh": "未读会话：点击跳到对应聊天。",
+    "en": "Unread conversations: click to jump into the chat."
+  },
+  "chat_send": {
+    "zh": "发送消息（Enter 发送，Shift+Enter 换行）。",
+    "en": "Send message (Enter to send, Shift+Enter for newline)."
+  },
+  "chat_attach": {
+    "zh": "发送本地文件到当前会话。",
+    "en": "Send a local file to this conversation."
+  },
+  "chat_more": {
+    "zh": "打开好友详情：备注、文件历史、免打扰与黑名单。",
+    "en": "Open friend details: note, file history, DND, and block."
   }
 }

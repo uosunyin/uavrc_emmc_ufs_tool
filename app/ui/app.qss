@@ -131,8 +131,49 @@ QFrame#diskCard:hover {
   background: #F3F4F6;
 }
 QFrame#diskCard[selected="true"] {
+  border: 1px solid #93C5FD;
+  background: #EFF6FF;
+}
+QLabel#diskCardCheck {
   border: 1px solid #D1D5DB;
-  background: #F3F4F6;
+  border-radius: 5px;
+  background: #FFFFFF;
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 700;
+}
+QLabel#diskCardCheck[checked="true"] {
+  background: #2563EB;
+  border-color: #2563EB;
+}
+QLabel#diskCardGpt {
+  font-size: 11px;
+  font-weight: 600;
+  background: transparent;
+  border: none;
+}
+QLabel#diskCardGpt[tone="ok"] {
+  color: #16A34A;
+}
+QLabel#diskCardGpt[tone="warn"] {
+  color: #B45309;
+}
+QLabel#diskPickerGpt {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: transparent;
+  border: none;
+}
+QLabel#diskPickerGpt[tone="ok"] {
+  color: #16A34A;
+}
+QLabel#diskPickerGpt[tone="warn"] {
+  color: #B45309;
+}
+QLabel#diskPickerGpt[tone="busy"] {
+  color: #2563EB;
 }
 QLabel#diskCardTitle {
   color: #111827;
@@ -253,12 +294,12 @@ QListWidget#mainNav::item {
   min-height: 28px;
 }
 QListWidget#mainNav::item:hover {
-  background: transparent;
+  background: #E4E7EC;
 }
 QListWidget#mainNav::item:selected {
-  background: transparent;
+  background: #E8EFFD;
   border: none;
-  color: #111827;
+  color: #1D4ED8;
   font-weight: 600;
 }
 /* collapsed: full-width rows so icons can truly center */
@@ -296,12 +337,354 @@ QLabel#cardSubtitle {
   font-size: 12px;
 }
 
+/* Empty state: centred icon + hint + primary action when no disk is selected. */
+QFrame#emptyState {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 12px;
+}
+QLabel#emptyStateIcon {
+  color: #9CA3AF;
+}
+QLabel#emptyStateTitle {
+  color: #111827;
+  font-size: 16px;
+  font-weight: 700;
+}
+QLabel#emptyStateHint {
+  color: #6B7280;
+  font-size: 12px;
+}
+
+/* Divider between functional groups in an action bar (selection | mode | actions).
+   Collects the row into clusters instead of one undifferentiated run of buttons. */
+QFrame#actionBarRule {
+  background: #E5E7EB;
+  border: none;
+}
+
+/* Metric tiles on the full-disk page: caption above, big mono value. */
+QFrame#metricTile {
+  background: #F9FAFB;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+}
+QLabel#metricCaption {
+  color: #6B7280;
+  font-size: 11px;
+}
+QLabel#metricValue {
+  color: #111827;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* Task meter: the progress / speed / ETA / stage card.
+   One primary copy in the「任务队列」tab plus a mirror on each operation page.
+
+   Layout is two bands so nothing is squeezed into one line:
+     header  ── 「任务状态」 … status pill … [中止任务]
+     bar     ── 6px track
+     cells   ── 进度 | 速度 | 预计剩余 | 阶段 (caption above value) */
+QFrame#taskMeter {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+}
+QLabel#meterTitle {
+  color: #111827;
+  font-size: 12px;
+  font-weight: 600;
+}
+QLabel#meterCaption {
+  color: #9CA3AF;
+  font-size: 11px;
+  font-weight: 500;
+}
+QLabel#meterValue {
+  color: #111827;
+  font-size: 12px;
+  font-weight: 600;
+}
+QFrame#meterRule {
+  background: #E5E7EB;
+  border: none;
+}
+/* Status pill: prefix (「状态:」) is stripped in code, colour carries the meaning. */
+QLabel#meterStatusPill {
+  color: #2563EB;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  border-radius: 9px;
+  padding: 1px 9px;
+  font-size: 11px;
+  font-weight: 600;
+}
+QLabel#meterStatusPill[state="running"] {
+  color: #2563EB;
+  background: #EFF6FF;
+  border-color: #BFDBFE;
+}
+QLabel#meterStatusPill[state="success"] {
+  color: #15803D;
+  background: #F0FDF4;
+  border-color: #BBF7D0;
+}
+QLabel#meterStatusPill[state="failed"] {
+  color: #B91C1C;
+  background: #FEF2F2;
+  border-color: #FECACA;
+}
+QLabel#meterStatusPill[state="aborted"] {
+  color: #B45309;
+  background: #FFFBEB;
+  border-color: #FDE68A;
+}
+QFrame#taskMeter QProgressBar {
+  background: #F3F4F6;
+  border: none;
+  border-radius: 3px;
+  /* The global QProgressBar sets min-height: 12px, which would override the widget's
+     own fixed height and defeat the 6px track. */
+  min-height: 6px;
+  max-height: 6px;
+}
+QFrame#taskMeter QProgressBar::chunk {
+  background: #2563EB;
+  border-radius: 3px;
+}
+QFrame#taskMeter QPushButton#dangerBtn {
+  /* Header action: a real 28px pill with side padding, not an inline 20px stub. */
+  padding: 2px 12px;
+  min-height: 24px;
+  max-height: 24px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+/* Hex find / replace row */
+QLineEdit#hexFindInput {
+  font-family: "Consolas", "Cascadia Mono", monospace;
+  font-size: 12px;
+  padding: 4px 8px;
+  border: 1px solid #E5E7EB;
+  border-radius: 8px;
+  background: #FFFFFF;
+}
+QLineEdit#hexFindInput:focus {
+  border: 1px solid #2563EB;
+}
+QFrame#hexSearchRule {
+  background: #E5E7EB;
+  border: none;
+}
+QDialog#hexSearchDialog {
+  background: #FFFFFF;
+}
+QLabel#hexFindStatus {
+  color: #6B7280;
+  font-size: 12px;
+}
+QLabel#hexFindStatus[tone="busy"] {
+  color: #2563EB;
+}
+QLabel#hexFindStatus[tone="ok"] {
+  color: #16A34A;
+  font-weight: 600;
+}
+QLabel#hexFindStatus[tone="warn"] {
+  color: #DC2626;
+}
+
+/* Hex page: search results live in their own zone under the data grid.
+   Cards repeat the reference design (value / position / repeat count) and wrap in
+   a band, so a long hit list scrolls that band instead of widening the window. */
+QFrame#hexResultStrip {
+  background: #F9FAFB;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+}
+QLabel#hexZoneCaption {
+  color: #374151;
+  font-size: 12px;
+  font-weight: 700;
+}
+QScrollArea#hexResultScroll {
+  background: transparent;
+  border: none;
+}
+QScrollArea#hexResultScroll > QWidget > QWidget {
+  background: transparent;
+}
+QFrame#hexResultPill {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 8px;
+}
+QFrame#hexResultPill[state="active"] {
+  background: #FFFBEB;
+  border: 1px solid #FBBF24;
+}
+QFrame#hexResultPill:hover {
+  border: 1px solid #93C5FD;
+  background: #EFF6FF;
+}
+QLabel#hexResultIndex {
+  color: #9CA3AF;
+  font-size: 11px;
+  font-weight: 700;
+}
+QFrame#hexResultPill[state="active"] QLabel#hexResultIndex {
+  color: #B45309;
+}
+QLabel#hexResultMeta {
+  color: #374151;
+  font-family: "Consolas", "Cascadia Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+QLabel#hexResultMore {
+  color: #6B7280;
+  font-size: 11px;
+  padding: 8px 4px;
+}
+
+/* Footer tabs: log / task queue */
+QTabWidget#footerTabs::pane {
+  border: none;
+  background: transparent;
+}
+/* Qt draws a #BCBCBC baseline under the tab bar even with ::pane borderless; kill it
+   so the footer shows no stray horizontal line above the log view. */
+QTabWidget#footerTabs QTabBar {
+  border: none;
+  border-bottom: none;
+  /* Tall enough to contain the 26px corner action (log clear) so the button does not
+     hang into the log view below the tab row. */
+  min-height: 26px;
+}
+QTabWidget#footerTabs QTabBar::tab {
+  background: transparent;
+  color: #6B7280;
+  border: none;
+  padding: 4px 10px;
+  margin-right: 2px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+QTabWidget#footerTabs QTabBar::tab:selected {
+  background: #E8EFFD;
+  color: #1D4ED8;
+}
+QTabWidget#footerTabs QTabBar::tab:hover:!selected {
+  background: #F3F4F6;
+  color: #374151;
+}
+/* Task queue rows (prototype LogPanel): one flat line per task —
+   name · target · bar · % · result · stop. No card chrome: the tab already
+   frames the list, and the running copy of the numbers lives in the row. */
+QListWidget#taskQueueList {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+  outline: none;
+  padding: 2px;
+}
+QListWidget#taskQueueList::item {
+  border-bottom: 1px solid #F3F4F6;
+  padding: 0px;
+}
+QLabel#taskKind {
+  color: #111827;
+  font-weight: 600;
+  font-size: 12px;
+}
+/* Empty queue placeholder: mirrors the list's frame so the tab does not read as
+   a blank grey panel before the first task runs. */
+QLabel#taskEmptyHint {
+  color: #9CA3AF;
+  font-size: 12px;
+  background: #FFFFFF;
+  border: 1px dashed #E5E7EB;
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+QLabel#taskTarget {
+  color: #6B7280;
+  font-size: 12px;
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+QLabel#taskPct {
+  color: #374151;
+  font-size: 12px;
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+QProgressBar#taskBar {
+  background: #ECEEF2;
+  border: none;
+  border-radius: 3px;
+  min-height: 6px;
+  max-height: 6px;
+}
+QProgressBar#taskBar::chunk {
+  background: #2563EB;
+  border-radius: 3px;
+}
+QProgressBar#taskBar[state="done"]::chunk {
+  background: #16A34A;
+}
+QProgressBar#taskBar[state="stopped"]::chunk {
+  background: #D97706;
+}
+QProgressBar#taskBar[state="failed"]::chunk {
+  background: #DC2626;
+}
+QProgressBar#taskBar[state="pending"]::chunk {
+  background: #C7D2FE;
+}
+QLabel#taskState {
+  color: #6B7280;
+  font-size: 12px;
+}
+QLabel#taskState[state="running"] {
+  color: #2563EB;
+  font-weight: 600;
+}
+QLabel#taskState[state="done"] {
+  color: #16A34A;
+}
+QLabel#taskState[state="failed"] {
+  color: #DC2626;
+}
+QLabel#taskState[state="stopped"] {
+  color: #D97706;
+}
+
+/* Icon-only button (log clear, per-row stop): square, no chrome until hover. */
+QToolButton#iconBtn {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 0px;
+}
+QToolButton#iconBtn:hover {
+  background: #F3F4F6;
+}
+QToolButton#iconBtn:pressed {
+  background: #E5E7EB;
+}
+QToolButton#iconBtn:disabled {
+  background: transparent;
+}
+
 QPushButton {
   background: #FFFFFF;
   color: #111827;
   border: 1px solid #E5E7EB;
   border-radius: 10px;
-  padding: 7px 14px;
+  /* 6+6 padding + 20 content + 2 border = 34px total: every button in a row matches. */
+  padding: 6px 14px;
   min-height: 20px;
 }
 QPushButton:hover {
@@ -322,7 +705,8 @@ QPushButton#primaryBtn {
   color: #FFFFFF;
   border: 1px solid #2563EB;
   border-radius: 10px;
-  padding: 8px 16px;
+  padding: 6px 16px;
+  min-height: 20px;
   font-size: 13px;
   font-weight: 600;
 }
@@ -362,7 +746,9 @@ QPushButton#ghostBtn {
   color: #111827;
   border: 1px solid #E5E7EB;
   border-radius: 10px;
-  padding: 8px 14px;
+  /* Same 34px total as the global QPushButton, so a mixed row lines up. */
+  padding: 6px 14px;
+  min-height: 20px;
   font-size: 13px;
 }
 QPushButton#ghostBtn:hover {
@@ -376,6 +762,27 @@ QPushButton#ghostBtn:disabled {
   color: #9CA3AF;
   background: #F9FAFB;
   border-color: #E5E7EB;
+}
+
+/* 商城入口：蓝色文字链接，不加边框，避免和主操作按钮抢注意力。 */
+QWidget#deviceBuyRow {
+  background: transparent;
+}
+QPushButton#linkBtn {
+  background: transparent;
+  color: #2563EB;
+  border: none;
+  padding: 2px 0;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+QPushButton#linkBtn:hover {
+  color: #1D4ED8;
+  text-decoration: underline;
+}
+QPushButton#linkBtn:pressed {
+  color: #1E40AF;
 }
 
 QToolButton#ghostBtn {
@@ -407,7 +814,8 @@ QPushButton#dangerBtn {
   color: #DC2626;
   border: 1px solid #FECACA;
   border-radius: 10px;
-  padding: 8px 14px;
+  padding: 6px 14px;
+  min-height: 20px;
 }
 QPushButton#dangerBtn:hover {
   background: #FEF2F2;
@@ -468,8 +876,11 @@ QPushButton#modeCard {
   color: #111827;
   border: 1px solid transparent;
   border-radius: 10px;
-  padding: 8px 16px;
+  padding: 6px 16px;
   font-weight: 600;
+  /* 6+6+20+2 = 34px, matching every other button in the action rows. */
+  min-height: 20px;
+  max-height: 20px;
   min-width: 72px;
 }
 QPushButton#modeCard:checked {
@@ -545,7 +956,9 @@ QToolButton#moreBtn {
   color: #111827;
   border: 1px solid #E5E7EB;
   border-radius: 10px;
-  padding: 7px 12px;
+  padding: 6px 12px;
+  min-height: 20px;
+  max-height: 20px;
 }
 QToolButton#moreBtn:hover {
   background: #F5F6F8;
@@ -594,6 +1007,10 @@ QTableWidget {
   gridline-color: #F3F4F6;
   selection-background-color: #DBEAFE;
   selection-color: #111827;
+}
+/* Row height leaves room for the vector check indicator (see _PartCheckDelegate). */
+QTableWidget::item {
+  padding: 6px 8px;
 }
 QHeaderView::section {
   background: #F9FAFB;
@@ -713,12 +1130,22 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 }
 
 QSplitter::handle {
-  background: #E5E7EB;
+  /* The handle draws itself (1px hairline + centred grip pill) in
+     ``_GripSplitterHandle.paintEvent``: QSS cannot paint a grip on the handle's
+     midpoint, and a flat QSS background here was what made the boundary look like
+     dead whitespace nobody would think to drag. Keep this transparent so the
+     custom paint shows through. */
+  background: transparent;
+}
+QSplitter::handle:vertical {
+  height: 10px;
 }
 
 QWidget#taskFooter {
   background: #FFFFFF;
-  border-top: 1px solid #E5E7EB;
+  /* The splitter handle paints the hairline + grip above this widget, so the footer
+     keeps no border of its own — two rules 10px apart would read as a band again. */
+  border-top: none;
 }
 
 /* Task footer operation log — dark console (override global QTextEdit) */
@@ -981,4 +1408,344 @@ QLabel#appsHotTitle {
 QLabel#appsHotSub {
   color: #6B7280;
   font-size: 11px;
+}
+
+/* ==========================================================================
+   好友与分享（三栏好友页 / 分段切换 / 气泡 / 分享卡片）
+   规范：docs/DESKTOP_UI_SPEC.md §7 §13；间距只用 4 / 8 / 12 / 16 四档
+   ========================================================================== */
+
+QWidget#friendsRoot {
+  background: #F5F6F8;
+}
+
+/* 页标题区：18/700 主色 + 12 muted 描述，间距 4（规范 §4 / §13） */
+QLabel#pageTitle {
+  color: #111827;
+  font-size: 18px;
+  font-weight: 700;
+}
+QLabel#pageDesc {
+  color: #6B7280;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+QFrame#friendPaneCard {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 12px;
+}
+
+QFrame#friendPaneDivider {
+  background: #E5E7EB;
+  border: none;
+  max-width: 1px;
+  min-width: 1px;
+}
+
+/* 栏内横线：同一 objectName，但方向是 horizontal，必须解除竖线的宽度约束 */
+QFrame#friendPaneDivider[orient="h"] {
+  max-width: 16777215px;
+  min-width: 0px;
+  max-height: 1px;
+  min-height: 1px;
+}
+
+/* 会话行：选中态用浅蓝铺底 + 圆角，不用主色填满。
+   行内是两行文字 + 未读角标，所以用 QFrame 承载子布局（按钮承载子控件会吃掉点击），
+   hover / selected 都用动态属性驱动，行为可预期。 */
+QFrame#friendRow {
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+}
+QFrame#friendRow[hover="true"] {
+  background: #F3F4F6;
+}
+QFrame#friendRow[selected="true"] {
+  background: #EFF6FF;
+}
+QFrame#friendRow[selected="true"][hover="true"] {
+  background: #E0EDFF;
+}
+
+QLabel#friendRowName {
+  color: #111827;
+  font-size: 13px;
+  font-weight: 600;
+}
+QFrame#friendRow[selected="true"] QLabel#friendRowName {
+  color: #1D4ED8;
+}
+QLabel#friendRowPreview {
+  color: #6B7280;
+  font-size: 12px;
+}
+QFrame#friendRow[selected="true"] QLabel#friendRowPreview {
+  color: #2563EB;
+}
+QLabel#friendRowTime {
+  color: #9CA3AF;
+  font-size: 11px;
+}
+
+QLabel#friendUnreadBadge {
+  background: #DC2626;
+  color: #FFFFFF;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0px 4px;
+  min-width: 16px;
+  max-height: 16px;
+}
+
+/* 好友请求卡 */
+QFrame#friendRequestCard {
+  background: #F9FAFB;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+}
+QLabel#friendRequestName {
+  color: #111827;
+  font-size: 13px;
+  font-weight: 600;
+}
+QLabel#friendRequestMeta {
+  color: #6B7280;
+  font-size: 11px;
+}
+
+/* 分段切换：灰底胶囊，选中白底 + 深色细边（与 storeCategoryTab:checked 同源） */
+QWidget#segTabs {
+  background: #F3F4F6;
+  border-radius: 10px;
+}
+QPushButton#segTab {
+  background: transparent;
+  color: #6B7280;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  min-height: 24px;
+}
+QPushButton#segTab:hover {
+  color: #111827;
+}
+QPushButton#segTab[active="true"] {
+  background: #FFFFFF;
+  color: #111827;
+  border: 1px solid #111827;
+  font-weight: 600;
+}
+
+/* 栏内小标题（区块标题） */
+QLabel#paneSectionTitle {
+  color: #6B7280;
+  font-size: 11px;
+  font-weight: 600;
+}
+QLabel#paneFieldLabel {
+  color: #6B7280;
+  font-size: 12px;
+}
+QLabel#paneFieldValue {
+  color: #111827;
+  font-size: 12px;
+}
+QLabel#paneEmptyHint {
+  color: #6B7280;
+  font-size: 13px;
+}
+
+/* 会话头顶栏 */
+QWidget#chatHeader {
+  background: #FFFFFF;
+  border-bottom: 1px solid #F3F4F6;
+}
+QLabel#chatPeerName {
+  color: #111827;
+  font-size: 14px;
+  font-weight: 600;
+}
+QLabel#chatPeerState {
+  color: #6B7280;
+  font-size: 11px;
+}
+
+/* 消息区 */
+QWidget#chatScrollBody {
+  background: #FFFFFF;
+}
+
+/* 输入区：上边 1px 结构线，内边距 12 */
+QWidget#chatInputWrap {
+  border-top: 1px solid #E5E7EB;
+  background: #FFFFFF;
+}
+
+/* 气泡：我方主色白字、对方浅灰深字。
+   注意：QSS 不支持单边圆角（border-bottom-right-radius），四角统一 12，
+   贴合方向由布局的 col stretch 表达，不靠非对称圆角。 */
+QLabel#msgBubbleMe {
+  background: #2563EB;
+  color: #FFFFFF;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+QLabel#msgBubblePeer {
+  background: #F5F6F8;
+  color: #111827;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+QLabel#msgSenderName {
+  color: #9CA3AF;
+  font-size: 11px;
+}
+
+/* 分享卡片（链接 / 项目档案 / 文件） */
+QFrame#shareCard {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+}
+QFrame#shareCardMine {
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  border-radius: 10px;
+}
+QLabel#shareCardTitle {
+  color: #111827;
+  font-size: 13px;
+  font-weight: 600;
+}
+QLabel#shareCardMeta {
+  color: #6B7280;
+  font-size: 11px;
+}
+QLabel#shareCardLink {
+  color: #2563EB;
+  font-size: 11px;
+}
+
+/* 云数据表 */
+QTableWidget#cloudTable {
+  background: #FFFFFF;
+  border: none;
+  gridline-color: transparent;
+  font-size: 13px;
+}
+QTableWidget#cloudTable::item {
+  border-bottom: 1px solid #F3F4F6;
+  padding: 0px 8px;
+}
+QTableWidget#cloudTable::item:hover {
+  background: #F9FAFB;
+}
+/* 同款观感的列表（好友详情「文件」页签） */
+QListWidget#cloudTable {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+  font-size: 13px;
+  padding: 4px;
+}
+QListWidget#cloudTable::item {
+  border-bottom: 1px solid #F3F4F6;
+  padding: 6px 8px;
+}
+QListWidget#cloudTable::item:hover {
+  background: #F9FAFB;
+}
+QListWidget#cloudTable::item:selected {
+  background: #EFF6FF;
+  color: #111827;
+}
+QHeaderView::section#cloudTableHeader {
+  background: #FFFFFF;
+  color: #6B7280;
+  border: none;
+  border-bottom: 1px solid #E5E7EB;
+  padding: 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* 表单（弹层 / 右栏编辑） */
+QLabel#formLabel {
+  color: #374151;
+  font-size: 12px;
+  font-weight: 500;
+}
+QLabel#formHint {
+  color: #9CA3AF;
+  font-size: 11px;
+}
+QLineEdit#formInput {
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 13px;
+  min-height: 22px;
+}
+QLineEdit#formInput:focus {
+  border-color: #2563EB;
+}
+
+/* 静默危险操作（右栏拉黑 / 删除） */
+QPushButton#dangerTextBtn {
+  background: transparent;
+  border: none;
+  color: #DC2626;
+  font-size: 13px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  text-align: left;
+}
+QPushButton#dangerTextBtn:hover {
+  background: #FEF2F2;
+}
+
+/* 搜索框（好友列表） */
+QLineEdit#friendSearch {
+  background: #F5F6F8;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+  padding: 6px 10px 6px 30px;
+  font-size: 13px;
+  min-height: 22px;
+}
+QLineEdit#friendSearch:focus {
+  background: #FFFFFF;
+  border-color: #2563EB;
+}
+
+/* 三栏滚动区：白底、无边框、细滚动条 */
+QScrollArea#paneScroll,
+QScrollArea#paneScroll > QWidget {
+  background: #FFFFFF;
+  border: none;
+}
+/* 同一个 objectName 也挂在滚动区内部的 body / stack 上：
+   只写 QScrollArea 选择器时它们匹配不到，就会露出默认窗口灰 #EFEFEF，
+   表现为左栏和右栏各一块灰色圆角块。 */
+QWidget#paneScroll {
+  background: #FFFFFF;
+  border: none;
+}
+
+/* 三栏分割条：不画把手，栏间靠 1px 竖线分隔，拖动区域仍保留 4px 便于操作 */
+QSplitter#friendSplitter::handle {
+  background: transparent;
+  width: 4px;
+}
+QSplitter#friendSplitter::handle:hover {
+  background: #E5E7EB;
 }

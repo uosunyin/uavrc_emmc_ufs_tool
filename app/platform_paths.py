@@ -7,7 +7,7 @@ import sys
 from typing import Tuple
 
 APP_DATA_FOLDER = "UAVRC_EMMC_UFS_Tool"
-WORKSPACE_SUBDIRS = ("partition_io", "memory_io", "backups", "mipi_io")
+WORKSPACE_SUBDIRS = ("partition_io", "memory_io", "backups", "mipi_io", "downloads")
 
 
 def is_windows() -> bool:

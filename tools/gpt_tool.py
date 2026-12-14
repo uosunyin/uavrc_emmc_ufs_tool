@@ -1,4 +1,5 @@
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,114 @@ from typing import BinaryIO, List, Optional, Tuple
 
 SECTOR_SIZE = 512
 DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1MB
+
+
+def _darwin_disk_n(path: str) -> Optional[str]:
+    name = os.path.basename(str(path or "").strip())
+    if name.startswith("rdisk") and name[5:].isdigit():
+        return name[5:]
+    if name.startswith("disk") and name[4:].isdigit():
+        return name[4:]
+    return None
+
+
+def device_open_candidates(path: str) -> List[str]:
+    """Prefer raw rdisk, then buffered disk, on Darwin whole-disk nodes."""
+    raw = (path or "").strip()
+    if sys.platform != "darwin":
+        return [raw] if raw else []
+    n = _darwin_disk_n(raw)
+    if n is None:
+        return [raw] if raw else []
+    rdisk, disk = f"/dev/rdisk{n}", f"/dev/disk{n}"
+    requested = raw if raw.startswith("/dev/") else rdisk
+    ordered = [requested, rdisk, disk]
+    out: List[str] = []
+    for cand in ordered:
+        if cand in out:
+            continue
+        if os.path.exists(cand) or cand == requested:
+            out.append(cand)
+    return out or [raw]
+
+
+def _authopen_fd(path: str, flags: int) -> Optional[int]:
+    """Ask Apple's authopen for an fd (TCC-aware). Fail-soft."""
+    authopen = "/usr/libexec/authopen"
+    if sys.platform != "darwin" or not os.path.isfile(authopen):
+        return None
+    import array
+    import socket
+    import subprocess
+
+    sp0 = sp1 = None
+    proc = None
+    try:
+        sp0, sp1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        proc = subprocess.Popen(
+            [authopen, "-o", str(int(flags)), path],
+            stdin=subprocess.DEVNULL,
+            stdout=sp1.fileno(),
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            pass_fds=(sp1.fileno(),),
+        )
+        sp1.close()
+        sp1 = None
+        _msg, anc, _flg, _addr = sp0.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+        rc = proc.wait()
+        proc = None
+        if rc != 0:
+            return None
+        for level, typ, data in anc:
+            if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                fds = array.array("i")
+                fds.frombytes(data[: fds.itemsize])
+                if fds:
+                    return int(fds[0])
+        return None
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        for sock in (sp0, sp1):
+            if sock is None:
+                continue
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def open_raw_device(path: str, mode: str = "rb"):
+    """Open a whole-disk node. Darwin retries rdisk → disk, then authopen."""
+    if sys.platform != "darwin":
+        return open(path, mode, buffering=0)
+    write = ("+" in mode) or (mode.startswith("w"))
+    flags = os.O_RDWR if write else os.O_RDONLY
+    last: Optional[OSError] = None
+    for cand in device_open_candidates(path):
+        try:
+            fd = os.open(cand, flags)
+            return os.fdopen(fd, mode, buffering=0)
+        except OSError as e:
+            last = e
+    if last is not None and last.errno in (errno.EPERM, errno.EACCES, errno.EBUSY):
+        fd = _authopen_fd(path, flags)
+        if fd is not None:
+            return os.fdopen(fd, mode, buffering=0)
+        extra = (
+            " macOS denied whole-disk open (Errno %s). Unmount the volume in Finder "
+            "or grant Full Disk Access, then retry."
+        ) % (last.errno,)
+        raise OSError(last.errno, os.strerror(last.errno) + extra, path) from last
+    if last is not None:
+        raise last
+    raise OSError(errno.ENOENT, "No such device", path)
 
 
 def resolve_disk_device_path(disk: Optional[int] = None, device: Optional[str] = None) -> str:
@@ -169,13 +278,13 @@ def _parse_gpt_from_stream_at(f: BinaryIO, base: int) -> Tuple[GptHeader, List[G
 
 def parse_gpt_from_physicaldrive(physicaldrive_number: int) -> Tuple[GptHeader, List[GptPartition]]:
     disk_path = resolve_disk_device_path(disk=int(physicaldrive_number))
-    with open(disk_path, "rb", buffering=0) as f:
+    with open_raw_device(disk_path, "rb") as f:
         return _parse_gpt_from_stream_at(f, 0)
 
 
 def parse_gpt_from_device(device_path: str) -> Tuple[GptHeader, List[GptPartition]]:
     disk_path = resolve_disk_device_path(device=device_path)
-    with open(disk_path, "rb", buffering=0) as f:
+    with open_raw_device(disk_path, "rb") as f:
         return _parse_gpt_from_stream_at(f, 0)
 
 
@@ -185,6 +294,13 @@ def parse_gpt_from_file(image_path: str, base_offset: int = 0) -> Tuple[GptHeade
         raise ValueError("base_offset must be non-negative")
     with open(image_path, "rb", buffering=0) as f:
         return _parse_gpt_from_stream_at(f, base_offset)
+
+
+PROTECTED_ERASE_NAMES = frozenset({"gpt"})
+
+
+def _is_protected_erase_name(name: str) -> bool:
+    return (name or "").strip().lower() in PROTECTED_ERASE_NAMES
 
 
 def _find_partition(parts: List[GptPartition], name: str) -> Optional[GptPartition]:
@@ -262,7 +378,7 @@ def _auto_benchmark_chunk_size(disk_path: str, offset: int, total_bytes: int) ->
     best_chunk = DEFAULT_CHUNK_SIZE
     best_bps = -1.0
 
-    with open(disk_path, "rb", buffering=0) as f:
+    with open_raw_device(disk_path, "rb") as f:
         for ch in candidates:
             start = time.time()
             remaining = probe
@@ -316,7 +432,7 @@ def _dump_range(
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     if show_progress:
         _emit_stage("transfer", progress_kind or "read")
-    with open(disk_path, "rb", buffering=0) as f, open(out_path, "wb") as w:
+    with open_raw_device(disk_path, "rb") as f, open(out_path, "wb") as w:
         f.seek(offset)
         remaining = size
         done = 0
@@ -350,7 +466,7 @@ def _sha256_of_file(path: str, chunk_size: int = 1024 * 1024) -> str:
 
 def _sha256_of_range(disk_path: str, offset: int, size: int, chunk_size: int = 1024 * 1024) -> str:
     h = hashlib.sha256()
-    with open(disk_path, "rb", buffering=0) as f:
+    with open_raw_device(disk_path, "rb") as f:
         f.seek(offset)
         remaining = size
         while remaining > 0:
@@ -429,7 +545,7 @@ def _write_range(
     if show_progress:
         _emit_stage("transfer", progress_kind or "write")
     # Write and (optionally) verify.
-    with open(in_path, "rb") as r, open(disk_path, "r+b", buffering=0) as w:
+    with open(in_path, "rb") as r, open_raw_device(disk_path, "r+b") as w:
         w.seek(offset)
         remaining = write_size
         done = 0
@@ -468,6 +584,49 @@ def _write_range(
         if in_hash != out_hash:
             raise IOError(f"VERIFY FAILED: input SHA256={in_hash} disk_range SHA256={out_hash}")
         print(f"verify_ok SHA256={out_hash}")
+
+
+def _erase_range(
+    disk_path: str,
+    offset: int,
+    size: int,
+    *,
+    fill_byte: int = 0x00,
+    dry_run: bool = True,
+    chunk_size: int = 1024 * 1024,
+    show_progress: bool = False,
+    progress_kind: str = "erase",
+) -> None:
+    fill_byte = int(fill_byte) & 0xFF
+    if size <= 0:
+        raise SystemExit("erase size must be positive")
+    if dry_run:
+        print(
+            f"[dry-run] would erase {size} bytes at offset={offset} "
+            f"fill=0x{fill_byte:02X} on {disk_path}"
+        )
+        return
+    if show_progress:
+        _emit_stage("transfer", progress_kind or "erase")
+    block = bytes([fill_byte]) * max(1, min(int(chunk_size), int(size)))
+    with open(disk_path, "r+b", buffering=0) as w:
+        w.seek(offset)
+        remaining = size
+        done = 0
+        start_ts = time.time()
+        while remaining > 0:
+            n = chunk_size if remaining > chunk_size else remaining
+            if n == len(block):
+                w.write(block)
+            else:
+                w.write(bytes([fill_byte]) * n)
+            remaining -= n
+            done += n
+            if show_progress:
+                _emit_progress(progress_kind, done, size, start_ts)
+        if show_progress:
+            _emit_progress(progress_kind, size, size, start_ts)
+    print(f"erased offset={offset} size={size} fill=0x{fill_byte:02X}")
 
 
 def main() -> int:
@@ -579,9 +738,22 @@ def main() -> int:
     p_write_test.add_argument("--progress", action="store_true", help="输出进度与速度")
     _add_speed_args(p_write_test)
 
+    p_erase = sub.add_parser("erase", help="擦除分区内容（填充字节，不改 GPT 表项）")
+    _add_disk_source(p_erase)
+    p_erase.add_argument("--name", required=True, help="分区名（GPT PartitionName）")
+    p_erase.add_argument(
+        "--fill",
+        default="0x00",
+        help="填充字节（十六进制或十进制），默认 0x00",
+    )
+    p_erase.add_argument("--dry-run", action="store_true", help="只预演，不真正擦除")
+    p_erase.add_argument("--i-know-what-im-doing", action="store_true", help="必须显式提供才允许真正擦除")
+    p_erase.add_argument("--progress", action="store_true", help="输出进度与速度")
+    _add_speed_args(p_erase)
+
     args = ap.parse_args()
     want_progress = bool(getattr(args, "progress", False))
-    if want_progress and args.cmd in ("dump", "dump-range", "write", "write-test"):
+    if want_progress and args.cmd in ("dump", "dump-range", "write", "write-test", "erase"):
         _emit_stage("prepare", args.cmd)
 
     if args.cmd == "write-test":
@@ -866,6 +1038,37 @@ def main() -> int:
                 progress_kind="restore",
             )
             print("restored_ok")
+        return 0
+
+    if args.cmd == "erase":
+        if not args.dry_run and not args.i_know_what_im_doing:
+            raise SystemExit("Refusing to erase without --i-know-what-im-doing. Use --dry-run first.")
+        if _is_protected_erase_name(args.name):
+            raise SystemExit(
+                f"Refusing to erase protected partition {args.name!r} "
+                "(contains GPT / partition table)."
+            )
+        p = _find_partition(parts, args.name)
+        if not p:
+            raise SystemExit(f"Partition not found by name: {args.name}")
+        fill_byte = int(str(args.fill), 0) & 0xFF
+        explicit_chunk = int(args.chunk_size, 0) if args.chunk_size else None
+        if explicit_chunk is None and args.speed_mode == "auto":
+            chunk = _auto_benchmark_chunk_size(disk_path, p.start_offset_bytes, p.size_bytes)
+        else:
+            chunk = _resolve_chunk_size(args.speed_mode, p.size_bytes, explicit_chunk)
+        print(f"speed_mode={args.speed_mode} chunk_size={chunk}")
+        _erase_range(
+            disk_path,
+            p.start_offset_bytes,
+            p.size_bytes,
+            fill_byte=fill_byte,
+            dry_run=args.dry_run,
+            chunk_size=chunk,
+            show_progress=args.progress,
+            progress_kind="erase",
+        )
+        print(f"erased {p.name} fill=0x{fill_byte:02X} bytes={p.size_bytes}")
         return 0
 
     raise SystemExit("Unknown command")

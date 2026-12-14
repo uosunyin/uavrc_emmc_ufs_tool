@@ -289,7 +289,7 @@
       display: flex; flex-direction: column; gap: 4px;
       font-size: 11px; color: var(--muted); font-weight: 600;
     }
-    input[type=text], textarea {
+    input[type=text], input[type=number], input[type=password], textarea {
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 8px 10px;
@@ -298,8 +298,13 @@
       color: var(--text);
       background: #fff;
       outline: none;
+      box-sizing: border-box;
+      height: 34px;
     }
-    textarea { min-height: 80px; resize: vertical; }
+    textarea { height: auto; min-height: 80px; resize: vertical; }
+    input[type=number] { -moz-appearance: textfield; appearance: textfield; }
+    input[type=number]::-webkit-outer-spin-button,
+    input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
     input:focus, textarea:focus {
       border-color: var(--primary);
       box-shadow: 0 0 0 3px var(--primary-soft);
@@ -404,6 +409,49 @@
     }
     .modal h2 { margin: 0 0 12px; font-size: 15px; }
     .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+    /* ---- 分享弹层：与桌面端规范同观感（宽 400、圆角 12、内边距 16、字段间距 12）---- */
+    .modal.wide { width: 400px; }
+    .modal .modal-sub { margin: -8px 0 12px; font-size: 12px; color: var(--muted); }
+    .modal .field-hint { font-size: 11px; color: #9CA3AF; margin-top: 4px; }
+    /* 弹层里的字段一律整宽、纵向 12px 间隔：有效期胶囊、密码框、次数框三者左缘对齐 */
+    .modal label.field { width: 100%; }
+    .modal .field + .field { margin-top: 12px; }
+    .modal .field .seg { align-self: flex-start; }
+    .modal .field .share-err { margin-top: 4px; }
+    .share-target {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px; border: 1px solid var(--border); border-radius: 10px;
+      margin-bottom: 8px; background: var(--card);
+    }
+    .share-target .av {
+      width: 28px; height: 28px; border-radius: 999px; flex: none;
+      background: #E0E7FF; color: #1D4ED8; font-size: 12px; font-weight: 700;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .share-target .info { min-width: 0; flex: 1; }
+    .share-target .nm { font-size: 13px; font-weight: 600; color: var(--text); }
+    .share-target .em { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .share-list { max-height: 216px; overflow-y: auto; margin-bottom: 4px; }
+    .seg {
+      display: inline-flex; background: #F3F4F6; border-radius: 10px; padding: 4px; gap: 0;
+    }
+    .seg button {
+      border: 1px solid transparent; background: transparent; color: var(--muted);
+      font-size: 12px; font-weight: 500; padding: 4px 12px; border-radius: 8px; cursor: pointer;
+    }
+    .seg button.active { background: #FFFFFF; color: var(--text); border-color: var(--text); font-weight: 600; }
+    .share-result {
+      margin-top: 12px; padding: 10px; border: 1px solid var(--border); border-radius: 10px;
+      background: #F9FAFB;
+    }
+    .share-result .lnk {
+      font-size: 11px; color: var(--primary); word-break: break-all; user-select: all;
+    }
+    .share-result .meta { margin-top: 4px; font-size: 11px; color: var(--muted); }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .btn-row.divided { border-top: 1px solid #F3F4F6; padding-top: 8px; margin-top: 8px; }
+    .share-err { margin-top: 8px; font-size: 12px; color: var(--danger); }
   </style>
 </head>
 <body>
@@ -515,6 +563,62 @@
       <div class="actions">
         <button class="btn" id="btnLinkCancel">取消</button>
         <button class="btn primary" id="btnLinkOk">关联</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="shareFriendModal">
+    <div class="modal wide">
+      <h2>分享给好友</h2>
+      <div class="modal-sub" id="shareFriendSub">选择好友并附一句话</div>
+      <div class="share-list" id="shareFriendList"></div>
+      <label class="field">附言
+        <input type="text" id="shareFriendMsg" placeholder="可选，例如：整盘镜像已打包" />
+      </label>
+      <div class="share-err" id="shareFriendErr" style="display:none"></div>
+      <div class="actions">
+        <button class="btn" id="btnShareFriendCancel">取消</button>
+        <button class="btn primary" id="btnShareFriendOk">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="shareLinkModal">
+    <div class="modal wide">
+      <h2>生成分享链接</h2>
+      <div class="modal-sub" id="shareLinkSub">设置有效期与访问密码</div>
+
+      <label class="field">有效期
+        <div class="seg" id="shareLinkExpire" data-value="0">
+          <button type="button" data-value="1">1 小时</button>
+          <button type="button" data-value="24" class="active">1 天</button>
+          <button type="button" data-value="168">7 天</button>
+          <button type="button" data-value="0">永久</button>
+        </div>
+      </label>
+
+      <label class="field">访问密码
+        <input type="text" id="shareLinkPassword" placeholder="留空则无需密码" autocomplete="off" />
+        <div class="field-hint">设置后访问者需输入密码才能下载</div>
+      </label>
+
+      <label class="field">下载次数上限
+        <input type="number" id="shareLinkMax" min="0" step="1" placeholder="不限" />
+        <div class="field-hint">0 或留空表示不限次数</div>
+        <div class="share-err" id="shareLinkMaxErr" style="display:none"></div>
+      </label>
+
+      <div class="share-result" id="shareLinkResult" style="display:none">
+        <div class="lnk" id="shareLinkUrl"></div>
+        <div class="meta" id="shareLinkMeta"></div>
+      </div>
+      <div class="share-err" id="shareLinkErr" style="display:none"></div>
+
+      <div class="actions">
+        <button class="btn" id="btnShareLinkCancel">关闭</button>
+        <button class="btn" id="btnShareLinkCopy" style="display:none">复制链接</button>
+        <button class="btn" id="btnShareLinkOpen" style="display:none">浏览器打开</button>
+        <button class="btn primary" id="btnShareLinkOk">生成链接</button>
       </div>
     </div>
   </div>
