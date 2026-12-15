@@ -27,7 +27,17 @@ from ui.chat_components import (
     FileAttachmentCard,
     MessageBubble,
 )
+from ui.chat_view import ChatView
+from ui.chat_share import (
+    pick_cloud_for_share,
+    pick_device_for_share,
+    share_extra_for,
+    share_row_from_payload,
+)
 from ui.icons import nav_icon
+from ui.msg_api import normalize_messages, resolve_peer
+from chat.send_service import send_with_local_echo
+from chat.local_store import conversation_key as _conversation_key
 
 
 def _state_text(t_fn, peer: dict) -> str:
@@ -321,13 +331,12 @@ class MessagesDrawer(QtWidgets.QWidget):
                 return
             data = res.get("data") or {}
             all_friends = data.get("friends") or []
-            # 抽屉里只列「他加我、等我接受」的（incoming=True）；
-            # 我发出去的那些不该出现「接受」按钮，否则点了等于接受自己的申请
+            # 只列还没落定的申请；接受/拒绝/撤回按钮按 incoming 决定，
+            # 不能再靠 status 猜（镜像行 invited 的 owner 是收件人自己）。
             self._friend_requests = [
                 f
                 for f in all_friends
                 if str(f.get("status") or "").lower() in {"pending", "requested", "invited", "incoming"}
-                and bool(f.get("incoming", str(f.get("status") or "").lower() in {"invited", "incoming"}))
             ]
             self._requests_list.clear()
             for f in self._friend_requests:
@@ -335,26 +344,72 @@ class MessagesDrawer(QtWidgets.QWidget):
                     f.get("remark") or f.get("display_name") or f.get("peer_email") or f.get("peer_id") or "?"
                 )
                 fid = str(f.get("id") or f.get("friendship_id") or "")
+                incoming = bool(f.get("incoming"))
+                label = self._t("想加你为好友", "Wants to be your friend") if incoming else self._t(
+                    "已发送申请", "Request sent"
+                )
+                # 带上时间：同一个人可能反复申请，没有时间就分不清哪条是新的。
+                stamp = str(f.get("created_at") or "")[:16].replace("T", " ")
+                if stamp:
+                    label = f"{label} · {stamp}"
                 item = QtWidgets.QListWidgetItem(email)
                 item.setData(QtCore.Qt.ItemDataRole.UserRole, f)
                 # 自定义 widget: 行内按钮
                 wrap = QtWidgets.QWidget()
-                wl = QtWidgets.QHBoxLayout(wrap)
-                wl.setContentsMargins(0, 0, 0, 0)
-                wl.setSpacing(8)
+                wl = QtWidgets.QVBoxLayout(wrap)
+                wl.setContentsMargins(2, 2, 2, 2)
+                wl.setSpacing(6)
+                top = QtWidgets.QHBoxLayout()
+                top.setContentsMargins(0, 0, 0, 0)
+                top.setSpacing(8)
                 avatar = Avatar(email[:1].upper() or "?", size=32)
-                wl.addWidget(avatar)
+                top.addWidget(avatar)
+                who = QtWidgets.QVBoxLayout()
+                who.setContentsMargins(0, 0, 0, 0)
+                who.setSpacing(0)
                 lbl = QtWidgets.QLabel(email)
                 lbl.setStyleSheet(f"color:{COLOR_TEXT}; font-size:13px;")
-                wl.addWidget(lbl, 1)
-                accept_btn = QtWidgets.QPushButton(self._t("接受", "Accept"))
-                accept_btn.setStyleSheet(
-                    f"QPushButton{{background:{COLOR_SUCCESS}; color:#FFFFFF; border:none; border-radius:6px; padding:3px 10px;}}"
-                )
-                accept_btn.clicked.connect(lambda _=False, x=fid: self._accept_friend(x))
-                wl.addWidget(accept_btn)
+                who.addWidget(lbl)
+                sub = QtWidgets.QLabel(label)
+                sub.setStyleSheet(f"color:{COLOR_TEXT_SUB}; font-size:11px;")
+                who.addWidget(sub)
+                top.addLayout(who, 1)
+                wl.addLayout(top)
+
+                actions = QtWidgets.QHBoxLayout()
+                actions.setContentsMargins(0, 0, 0, 0)
+                actions.setSpacing(8)
+                actions.addStretch(1)
+                if incoming:
+                    accept_btn = QtWidgets.QPushButton(self._t("接受", "Accept"))
+                    accept_btn.setStyleSheet(
+                        f"QPushButton{{background:{COLOR_SUCCESS}; color:#FFFFFF; border:none;"
+                        " border-radius:6px; padding:3px 10px;}"
+                    )
+                    accept_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                    accept_btn.clicked.connect(lambda _=False, x=fid: self._accept_friend(x))
+                    actions.addWidget(accept_btn)
+                    decline_btn = QtWidgets.QPushButton(self._t("拒绝", "Decline"))
+                    decline_btn.setStyleSheet(
+                        f"QPushButton{{background:transparent; color:{COLOR_TEXT_SUB};"
+                        f" border:1px solid {COLOR_BORDER}; border-radius:6px; padding:3px 10px;}}"
+                    )
+                    decline_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                    decline_btn.clicked.connect(lambda _=False, x=fid: self._decline_friend(x))
+                    actions.addWidget(decline_btn)
+                else:
+                    cancel_btn = QtWidgets.QPushButton(self._t("撤回", "Withdraw"))
+                    cancel_btn.setStyleSheet(
+                        f"QPushButton{{background:transparent; color:{COLOR_TEXT_SUB};"
+                        f" border:1px solid {COLOR_BORDER}; border-radius:6px; padding:3px 10px;}}"
+                    )
+                    cancel_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                    cancel_btn.clicked.connect(lambda _=False, x=fid: self._cancel_friend(x))
+                    actions.addWidget(cancel_btn)
+                wl.addLayout(actions)
                 self._requests_list.addItem(item)
                 self._requests_list.setItemWidget(item, wrap)
+                item.setSizeHint(wrap.sizeHint())
             self._set_empty(
                 self._requests_list,
                 self._t("暂无好友请求", "No friend requests"),
@@ -363,23 +418,36 @@ class MessagesDrawer(QtWidgets.QWidget):
         _run_thread(self, work, done)
 
     def _on_request_item_clicked(self, item) -> None:
+        """点行只做选中：接受是破坏性动作，必须有明确的按钮点击。
+
+        以前点一下行就直接接受，误触一次两人的关系就变了，而且没有撤销入口。
+        """
         if item is None:
             return
-        f = item.data(QtCore.Qt.ItemDataRole.UserRole) or {}
-        fid = str(f.get("id") or f.get("friendship_id") or "")
-        if fid:
-            self._accept_friend(fid)
+        self._requests_list.setCurrentItem(item)
 
     def _accept_friend(self, fid: str) -> None:
-        if not fid:
+        self._run_request_action(fid, "accept")
+
+    def _decline_friend(self, fid: str) -> None:
+        self._run_request_action(fid, "decline")
+
+    def _cancel_friend(self, fid: str) -> None:
+        self._run_request_action(fid, "cancel")
+
+    def _run_request_action(self, fid: str, action: str) -> None:
+        """好友申请类动作的统一入口：成功后刷新并请宿主对账未读。"""
+        if not fid or action not in {"accept", "decline", "cancel"}:
             return
         host_ctx = self._host_ctx() or {}
 
         def work():
-            return _api_request(host_ctx, "POST", f"/friends/{fid}/accept")
+            return _api_request(host_ctx, "POST", f"/friends/{fid}/{action}")
 
         def done(res, err, _th):
             self._refresh_requests()
+            # 角标由服务端对账，操作完立刻收一次，否则要等下一条 SSE 才降
+            self.unread_changed.emit()
 
         _run_thread(self, work, done)
 
@@ -450,7 +518,11 @@ class MessagesDrawer(QtWidgets.QWidget):
 # ============================================================================
 
 class ChatDialog(QtWidgets.QDialog):
-    """单聊 QDialog: 顶栏 / 消息列表 / 输入栏。"""
+    """单聊弹窗：薄壳，内部是 ``ui.chat_view.ChatView``。
+
+    与内嵌面板共用同一套头栏 / 气泡 / 输入栏，弹窗只多两件事：独立窗口尺寸，
+    以及「关闭」由系统标题栏负责（不再自绘第二个关闭按钮）。
+    """
 
     read_done = QtCore.Signal()  # 会话标已读后通知宿主对账未读
 
@@ -461,92 +533,105 @@ class ChatDialog(QtWidgets.QDialog):
         lang_zh: Callable[[], bool],
         t_fn: Callable[[str, str], str],
         parent=None,
+        history=None,
     ) -> None:
         super().__init__(parent)
         self._peer = peer_payload or {}
         self._host_ctx = host_ctx_fn
         self._lang_zh = lang_zh
         self._t = t_fn
-        self._messages: List[dict] = []
+        self._history = history
         self._do_not_disturb = False  # 本地缓存
         self._blacklisted = False  # 本地
 
         peer_email = str(self._peer.get("peer_email") or self._peer.get("peer_id") or "")
-        self.setWindowTitle(self._t("与 %s 聊天" if self._lang_zh() else "Chat with %s", peer_email) if False else f"{peer_email}")
-        self.resize(640, 720)
-        self.setMinimumSize(480, 520)
-        self.setStyleSheet(f"QDialog{{background:{COLOR_BG};}}")
+        self.setWindowTitle(f"{peer_email}")
+        # 尺寸记忆：用户拉大过一次就别每次都回到默认值
+        self._settings = QtCore.QSettings("EMMC_UFS_TOOL", "MVP")
+        saved = self._settings.value("ui/chat_dialog_size")
+        self.resize(720, 760)
+        if saved is not None:
+            try:
+                self.resize(saved)
+            except Exception:
+                pass
+        self.setMinimumSize(520, 560)
+        self.setObjectName("chatDialog")
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 顶栏
-        header = QtWidgets.QWidget()
-        header.setStyleSheet(f"background:{COLOR_BG}; border-bottom:1px solid {COLOR_BORDER};")
-        hl = QtWidgets.QHBoxLayout(header)
-        hl.setContentsMargins(12, 10, 12, 10)
-        hl.setSpacing(10)
-        avatar = Avatar(peer_email[:1].upper() or "?", size=36)
-        hl.addWidget(avatar)
-        title_box = QtWidgets.QVBoxLayout()
-        title_box.setContentsMargins(0, 0, 0, 0)
-        title_box.setSpacing(0)
-        name_lbl = QtWidgets.QLabel(peer_email or self._t("未知", "Unknown"))
-        name_lbl.setStyleSheet(f"color:{COLOR_TEXT}; font-size:14px; font-weight:600;")
-        title_box.addWidget(name_lbl)
-        state_lbl = QtWidgets.QLabel(_state_text(self._t, self._peer))
-        state_lbl.setStyleSheet(f"color:{COLOR_TEXT_SUB}; font-size:11px;")
-        title_box.addWidget(state_lbl)
-        hl.addLayout(title_box, 1)
-        self._more_btn = QtWidgets.QToolButton()
-        self._more_btn.setIcon(nav_icon("more", size=20))
-        self._more_btn.setIconSize(QtCore.QSize(20, 20))
-        self._more_btn.setAutoRaise(True)
-        self._more_btn.setFixedSize(32, 32)
-        self._more_btn.setStyleSheet(
-            "QToolButton{background:transparent; border:none; border-radius:6px;}"
-            "QToolButton:hover{background:#F3F4F6;}"
+        host = {
+            "avatar_for": (host_ctx_fn() or {}).get("avatar_for"),
+            "history": self._read_history,
+            "load_more": self._load_more,
+        }
+        self._view = ChatView(
+            t_fn=t_fn,
+            host=host,
+            compact=False,
+            show_popout=False,
+            parent=self,
         )
-        self._more_btn.clicked.connect(self._on_more_clicked)
-        hl.addWidget(self._more_btn)
-        close_btn = QtWidgets.QToolButton()
-        close_btn.setIcon(nav_icon("close", size=16))
-        close_btn.setIconSize(QtCore.QSize(16, 16))
-        close_btn.setAutoRaise(True)
-        close_btn.setFixedSize(28, 28)
-        close_btn.setStyleSheet(
-            "QToolButton{background:transparent; border:none; border-radius:6px;}"
-            "QToolButton:hover{background:#F3F4F6;}"
-        )
-        close_btn.clicked.connect(self.close)
-        hl.addWidget(close_btn)
-        root.addWidget(header)
-
-        # 消息列表
-        self._msg_list = QtWidgets.QListWidget()
-        self._msg_list.setStyleSheet(
-            f"QListWidget{{background:{COLOR_BG_SOFT}; border:none;}}"
-            f"QListWidget::item{{border:none; padding:0;}}"
-        )
-        self._msg_list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self._msg_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        root.addWidget(self._msg_list, 1)
-
-        # 输入栏
-        input_wrap = QtWidgets.QWidget()
-        input_wrap.setStyleSheet(f"background:{COLOR_BG}; border-top:1px solid {COLOR_BORDER};")
-        iwl = QtWidgets.QVBoxLayout(input_wrap)
-        iwl.setContentsMargins(12, 8, 12, 12)
-        iwl.setSpacing(0)
-        self._input = ChatInputBar(self._lang_zh())
-        self._input.text_submitted.connect(self._on_text_submitted)
-        self._input.file_requested.connect(self._on_file_requested)
-        iwl.addWidget(self._input)
-        root.addWidget(input_wrap)
+        self._view.more_requested.connect(self._on_more_clicked)
+        self._view.text_submitted.connect(self._on_text_submitted)
+        self._view.file_requested.connect(self._on_file_requested)
+        # 以前只接了「文件」：弹窗里的「云端 / 设备 / 复制链接」点了完全没反应。
+        self._view.cloud_requested.connect(self._on_cloud_requested)
+        self._view.device_requested.connect(self._on_device_requested)
+        self._view.link_copy_requested.connect(self._on_link_copy)
+        self._view.share_download_requested.connect(self._on_share_download)
+        self._view.share_copy_requested.connect(self._on_share_copy)
+        self._view.recall_requested.connect(self._on_recall)
+        self._view.set_my_id(self._my_id())
+        self._view.set_my_email(self._my_email())
+        self._view.set_my_avatar_url(str((host_ctx_fn() or {}).get("avatar_url") or ""))
+        self._view.set_peer(self._peer)
+        root.addWidget(self._view)
 
         self._refresh_messages()
+        self._subscribe_history()
+        self._sync_from_server()
 
+    # ----- 订阅 / 补收 -----
+    def _subscribe_history(self) -> None:
+        """任一端（内嵌面板 / 本弹窗 / 图谱分享 / SSE）写入本地库后刷新本窗口。"""
+        if self._history is None:
+            return
+        mine = self._peer_id()
+        my_id = self._my_id()
+
+        def _changed(key: str) -> None:
+            # key 是 "lo|hi" 形式的会话键：只刷自己的会话，别被别人带节奏。
+            if mine and my_id and key and key != _conversation_key(my_id, mine):
+                return
+            # 订阅驱动的刷新不该再标已读：用户可能正在看别的会话。
+            self._refresh_messages(mark_read=False)
+
+        try:
+            self._history.subscribe(_changed)
+        except Exception:
+            pass
+
+    def _sync_from_server(self) -> None:
+        """选中好友时把服务端这一会话的增量补进本地（覆盖离线期间的消息）。"""
+        if self._history is None:
+            return
+        peer_id = self._peer_id()
+        if not peer_id:
+            return
+        host_ctx = self._host_ctx() or {}
+
+        def _request(method: str, path: str, payload=None, **_kw):
+            return _api_request(host_ctx, method, path, payload)
+
+        try:
+            self._history.sync_peer(_request, peer_id, self._my_id())
+        except Exception:
+            pass
+
+    # ----- 身份 / 历史 -----
     def peer_payload(self) -> dict:
         return self._peer
 
@@ -554,11 +639,38 @@ class ChatDialog(QtWidgets.QDialog):
         ctx = self._host_ctx() or {}
         return str(ctx.get("user_id") or "")
 
-    def _refresh_messages(self) -> None:
-        peer_id = str(self._peer.get("peer_id") or self._peer.get("peer_email") or "")
+    def _my_email(self) -> str:
+        ctx = self._host_ctx() or {}
+        return str(ctx.get("user_email") or "")
+
+    def _peer_id(self) -> str:
+        return str(self._peer.get("peer_id") or self._peer.get("peer_email") or "")
+
+    def _read_history(self, peer_id: str, before: str = "", limit: int = 50) -> List[dict]:
+        if self._history is None:
+            return []
+        return self._history.page(peer_id, self._my_id(), before=before, limit=limit)
+
+    def _load_more(self) -> List[dict]:
+        rows = self._view._rows
+        earliest = str(rows[0].get("created_at") or "") if rows else ""
+        return self._read_history(self._peer_id(), before=earliest, limit=50)
+
+    def _refresh_messages(self, *, mark_read: bool = True) -> None:
+        peer_id = self._peer_id()
         if not peer_id:
             return
         host_ctx = self._host_ctx() or {}
+
+        if self._history is not None:
+            try:
+                rows = self._read_history(peer_id)
+            except Exception:
+                rows = []
+            self._view.set_messages(rows)
+            if mark_read:
+                self._mark_read()
+            return
 
         def work():
             return _api_request(host_ctx, "GET", f"/messages/peer/{peer_id}?limit=80")
@@ -567,70 +679,40 @@ class ChatDialog(QtWidgets.QDialog):
             if err or not res or res.get("error"):
                 return
             data = res.get("data") or {}
-            self._messages = data.get("messages") or []
-            self._render_messages()
-            # 标已读
-            def mark():
-                return _api_request(host_ctx, "POST", f"/messages/peer/{peer_id}/read")
-
-            def marked(_r, _e, _t):
-                # 会话已读后请宿主重新对账未读角标
-                self.read_done.emit()
-
-            _run_thread(self, mark, marked)
+            self._view.set_messages(normalize_messages(data.get("messages") or []))
+            if mark_read:
+                self._mark_read()
 
         _run_thread(self, work, done)
 
-    def _render_messages(self) -> None:
-        self._msg_list.clear()
-        my_id = self._my_id()
-        for m in self._messages:
-            who = "me" if str(m.get("from_user") or "") == my_id else "peer"
-            self._append_message(m, who=who, scroll=False)
-        self._msg_list.scrollToBottom()
+    def _mark_read(self) -> None:
+        peer_id = self._peer_id()
+        if not peer_id:
+            return
+        if self._history is not None:
+            try:
+                self._history.mark_read(peer_id, self._my_id())
+            except Exception:
+                pass
+        host_ctx = self._host_ctx() or {}
 
-    def _append_message(self, m: dict, *, who: str, scroll: bool = True) -> None:
-        item = QtWidgets.QListWidgetItem()
-        bubble = MessageBubble(who=who, payload=m, t_zh=self._lang_zh())
-        item.setSizeHint(bubble.sizeHint())
-        self._msg_list.addItem(item)
-        self._msg_list.setItemWidget(item, bubble)
-        if scroll:
-            self._msg_list.scrollToBottom()
+        def mark():
+            return _api_request(host_ctx, "POST", f"/messages/peer/{peer_id}/read")
+
+        def marked(_r, _e, _t):
+            self.read_done.emit()
+
+        _run_thread(self, mark, marked)
 
     # ----- 发送 -----
     def _on_text_submitted(self, text: str) -> None:
-        peer_id = str(self._peer.get("peer_id") or self._peer.get("peer_email") or "")
+        peer_id = self._peer_id()
         if not peer_id or not text:
             return
-        host_ctx = self._host_ctx() or {}
-        # 先乐观显示
-        optimistic = {
-            "body": text,
-            "kind": "text",
-            "from_user": self._my_id(),
-            "from_email": host_ctx.get("user_email") or "",
-        }
-        self._messages.append(optimistic)
-        self._append_message(optimistic, who="me")
-
-        def work():
-            return _api_request(host_ctx, "POST", f"/messages/peer/{peer_id}", {"kind": "text", "body": text})
-
-        def done(res, err, _th):
-            if err or not res or res.get("error"):
-                return
-            # 用真实返回替换
-            data = res.get("data") or {}
-            real = data.get("message") or {}
-            if real:
-                self._messages[-1] = real
-                self._render_messages()
-
-        _run_thread(self, work, done)
+        self._send(kind="text", body=text)
 
     def _on_file_requested(self) -> None:
-        peer_id = str(self._peer.get("peer_id") or self._peer.get("peer_email") or "")
+        peer_id = self._peer_id()
         if not peer_id:
             return
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -639,49 +721,173 @@ class ChatDialog(QtWidgets.QDialog):
         if not path:
             return
         host_ctx = self._host_ctx() or {}
+        uploader = host_ctx.get("upload_file")
         name = os.path.basename(path)
-
-        optimistic = {
-            "body": name,
-            "kind": "file",
-            "file_ref": path,
-            "from_user": self._my_id(),
-            "from_email": host_ctx.get("user_email") or "",
-        }
-        self._messages.append(optimistic)
-        self._append_message(optimistic, who="me")
+        if not callable(uploader):
+            # 没有上传通道就退回发本地路径：对方至少能看到文件名。
+            self._send(kind="file", body=name, file_ref=path)
+            return
 
         def work():
-            return _api_request(
-                host_ctx,
-                "POST",
-                f"/messages/peer/{peer_id}",
-                {"kind": "file", "body": name, "file_ref": path},
-            )
+            ref_id = uploader(path)
+            if not ref_id:
+                return {"error": {"code": "UPLOAD", "message": "upload failed"}}
+            return {"data": {"ref_id": ref_id}}
 
         def done(res, err, _th):
-            if err or not res or res.get("error"):
+            ref_id = ""
+            if not err and isinstance(res, dict) and not res.get("error"):
+                ref_id = str((res.get("data") or {}).get("ref_id") or "")
+            if not ref_id:
+                self._view.append_message(
+                    {
+                        "id": f"__send_fail_{QtCore.QDateTime.currentMSecsSinceEpoch()}",
+                        "from_user": self._my_id(),
+                        "to_user": peer_id,
+                        "kind": "text",
+                        "body": self._t(f"文件发送失败：{name}", f"Failed to send file: {name}"),
+                        "created_at": "",
+                    }
+                )
                 return
-            data = res.get("data") or {}
-            real = data.get("message") or {}
-            if real:
-                self._messages[-1] = real
-                self._render_messages()
+            # 与好友页一致：先上云再分享，对方拿到的才是可下载的引用。
+            self._send(kind="file", body=name, file_ref=f"vault:{ref_id}")
 
         _run_thread(self, work, done)
 
+    # ----- 云端 / 设备 / 链接 -----
+    def _on_cloud_requested(self) -> None:
+        if not self._peer_id():
+            return
+        host_ctx = self._host_ctx() or {}
+        active = QtWidgets.QApplication.activeWindow()
+        host = active if isinstance(active, QtWidgets.QWidget) else self
+        picked = pick_cloud_for_share(host, host_ctx, self._t)
+        if not picked:
+            return
+        for obj in picked:
+            ref_id = str(obj.get("ref_id") or "")
+            if not ref_id:
+                continue
+            self._send(
+                kind="share_archive",
+                body=str(obj.get("title") or ref_id),
+                file_ref=f"vault:{ref_id}",
+                extra=share_extra_for(obj),
+            )
+
+    def _on_device_requested(self) -> None:
+        """分享**一个**选中的设备档案（与内嵌面板同一套实现，避免两边行为不一致）。"""
+        if not self._peer_id():
+            return
+        picked = pick_device_for_share(self, self._host_ctx() or {}, self._t)
+        if not picked:
+            return
+        self._send(
+            kind="share_archive",
+            body=str(picked.get("title") or ""),
+            file_ref=str(picked.get("file_ref") or ""),
+            extra=dict(picked.get("extra") or {}),
+        )
+
+    def _on_link_copy(self, url: str) -> None:
+        if not url:
+            return
+        QtWidgets.QApplication.clipboard().setText(str(url))
+
+    def _on_share_download(self, payload: dict) -> None:
+        row = share_row_from_payload(payload)
+        handler = (self._host_ctx() or {}).get("share_download")
+        if not row["ref_id"]:
+            return
+        if callable(handler):
+            handler(row)
+
+    def _on_share_copy(self, payload: dict) -> None:
+        row = share_row_from_payload(payload)
+        handler = (self._host_ctx() or {}).get("cloud_copy_from_share")
+        if not row["ref_id"]:
+            return
+        if callable(handler):
+            handler(row)
+
+    def _on_recall(self, payload: dict) -> None:
+        """撤回自己发出的消息：本地先生效，再尽力同步服务端。"""
+        mid = str((payload or {}).get("id") or "")
+        if not mid:
+            return
+        if self._history is not None:
+            try:
+                self._history.recall(mid)
+            except Exception:
+                pass
+        self._view.mark_recalled(mid)
+        host_ctx = self._host_ctx() or {}
+
+        def work():
+            return _api_request(host_ctx, "POST", f"/messages/{mid}/recall")
+
+        def done(res, err, _th):
+            if err or not res or res.get("error"):
+                QtWidgets.QToolTip.showText(
+                    QtGui.QCursor.pos(),
+                    self._t(
+                        "已在本地撤回，但同步给对方失败（网络或服务端不可用）",
+                        "Recalled locally, but syncing to the peer failed",
+                    ),
+                )
+
+        _run_thread(self, work, done)
+
+    def _send(self, *, kind: str, body: str, file_ref: str = "", extra: Optional[dict] = None) -> None:
+        host_ctx = self._host_ctx() or {}
+        send_with_local_echo(
+            history=self._history,
+            request=lambda method, path, payload=None: _api_request(host_ctx, method, path, payload),
+            run=lambda work, done: _run_thread(self, work, done),
+            my_id=self._my_id(),
+            peer_id=self._peer_id(),
+            kind=kind,
+            body=body,
+            file_ref=file_ref,
+            extra=extra,
+            on_optimistic=self._view.append_message,
+            on_confirmed=self._view.update_message,
+        )
+
     # ----- SSE -----
     def on_sse_event(self, payload: dict) -> None:
-        evt = str(payload.get("event") or "")
+        """只处理属于本会话的消息，并按 id 去重。
+
+        SSE 载荷里**没有** ``peer_id``，旧代码按它过滤于是把消息全丢了；
+        现在用 ``resolve_peer`` 按 from_user/to_user 推方向，自己发的回显忽略。
+        """
+        evt = str((payload or {}).get("event") or "")
+        data = (payload or {}).get("data") or {}
+        if evt == "message_recall":
+            mid = str(data.get("id") or "")
+            if not mid:
+                return
+            if self._history is not None:
+                try:
+                    self._history.recall(mid)
+                except Exception:
+                    pass
+            self._view.mark_recalled(mid)
+            return
         if evt != "message":
             return
-        data = payload.get("data") or payload
-        if str(data.get("peer_id") or "") != str(self._peer.get("peer_id") or self._peer.get("peer_email") or ""):
+        me = self._my_id()
+        if str(data.get("from_user") or "") == me:
             return
-        if str(data.get("from_user") or "") == self._my_id():
+        if resolve_peer(data, me) != self._peer_id():
             return
-        self._messages.append(data)
-        self._append_message(data, who="peer")
+        if self._history is not None:
+            try:
+                self._history.append(data)
+            except Exception:
+                pass
+        self._view.append_message(data)
 
     # ----- 顶栏「…」 -----
     def _on_more_clicked(self) -> None:
@@ -696,7 +902,14 @@ class ChatDialog(QtWidgets.QDialog):
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             self._do_not_disturb = dlg.do_not_disturb()
             self._blacklisted = dlg.blacklisted()
-            self._input.set_enabled_send(not self._blacklisted)
+            self._view._input.set_enabled_send(not self._blacklisted)
+
+    def resizeEvent(self, ev) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        try:
+            self._settings.setValue("ui/chat_dialog_size", self.size())
+        except Exception:
+            pass
 
 
 # ============================================================================

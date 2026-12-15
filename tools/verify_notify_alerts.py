@@ -77,7 +77,11 @@ def main() -> int:
             check(f"{name} 是 PCM WAV", ok)
             check(f"{name} 时长合理", 0.15 <= dur <= 1.5, f"{dur:.3f}s")
     digests = {k: _digest(p) for k, p in paths.items() if os.path.isfile(p)}
-    check("三种提示音互不相同", len(set(digests.values())) == len(digests) == 3, str(digests))
+    check(
+        "每种提示音互不相同",
+        len(set(digests.values())) == len(digests) == len(notify_mod.SOUND_FILES),
+        str(digests),
+    )
 
     print("[2] 提醒时机与开关")
     alerts = []

@@ -1608,6 +1608,80 @@ QLabel#msgSenderName {
   color: #9CA3AF;
   font-size: 11px;
 }
+/* 单条消息的时间：比署名更淡，不抢气泡内容 */
+QLabel#msgTime {
+  color: #9CA3AF;
+  font-size: 10px;
+  padding: 0 4px;
+}
+/* 日期分隔行：「今天 / 昨天 / 2026-12-14」 */
+QLabel#msgDaySeparator {
+  color: #6B7280;
+  font-size: 11px;
+  background: #EEF1F5;
+  border-radius: 9px;
+  padding: 2px 10px;
+}
+/* 撤回占位：只留一句灰字，不画气泡 */
+QLabel#msgRecalled {
+  color: #9CA3AF;
+  font-size: 11px;
+  font-style: italic;
+  padding: 2px 2px;
+}
+/* 最新一条消息的 NEW 标签 */
+QLabel#msgNewTag {
+  background: #2563EB;
+  color: #FFFFFF;
+  border-radius: 8px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 600;
+}
+/* 会话头状态胶囊：彩点 + 文案，替代原来的灰色小字 */
+QLabel#chatStatusPill {
+  color: #4B5563;
+  font-size: 11px;
+  background: #F3F4F6;
+  border-radius: 9px;
+  padding: 1px 8px;
+}
+QLabel#chatStatusPill[presence="online"] {
+  color: #15803D;
+  background: #ECFDF3;
+}
+QLabel#chatStatusPill[presence="away"] {
+  color: #6B7280;
+  background: #F3F4F6;
+}
+/* 「新消息 ↓」浮标：只在用户回看历史时出现 */
+QPushButton#chatNewBadge {
+  background: #2563EB;
+  color: #FFFFFF;
+  border: none;
+  border-radius: 12px;
+  padding: 4px 12px;
+  font-size: 11px;
+  font-weight: 600;
+}
+QPushButton#chatNewBadge:hover { background: #1D4ED8; }
+
+/* 发送按钮两态：有内容主色实心，无内容灰底灰字（禁用态） */
+QPushButton#sendBtn {
+  background: #2563EB;
+  color: #FFFFFF;
+  border: 1px solid #2563EB;
+  border-radius: 10px;
+  padding: 6px 16px;
+  font-weight: 600;
+}
+QPushButton#sendBtn:hover { background: #1D4ED8; border-color: #1D4ED8; }
+QPushButton#sendBtn:pressed { background: #1E40AF; border-color: #1E40AF; }
+QPushButton#sendBtn:disabled {
+  background: #E5E7EB;
+  border-color: #E5E7EB;
+  color: #9CA3AF;
+}
 
 /* 分享卡片（链接 / 项目档案 / 文件） */
 QFrame#shareCard {

@@ -252,6 +252,18 @@
     "zh": "后台定时刷新 EMMC U3 PLUS 菜单就绪状态。关闭后仍可在打开菜单/对话框时更新。",
     "en": "Periodically refresh EMMC U3 PLUS menu readiness. When off, still updates on menu/dialog open."
   },
+  "settings_cb_notify_sound": {
+    "zh": "窗口最小化或不在前台时播放提示音：收到消息与任务结束各有不同音色。",
+    "en": "Play a sound while minimized or in the background: messages and task completion use different tones."
+  },
+  "settings_cb_notify_flash": {
+    "zh": "窗口最小化或不在前台时让任务栏图标闪烁，回到窗口后停止。",
+    "en": "Flash the taskbar icon while minimized or in the background; stops when you return to the window."
+  },
+  "settings_cb_notify_tray": {
+    "zh": "窗口最小化或不在前台时，通过系统托盘弹出气泡提醒；系统不支持托盘时该项不可用。",
+    "en": "Show a tray bubble while minimized or in the background; unavailable when the system has no tray."
+  },
   "settings_btn_export": {
     "zh": "把当前设置导出为 JSON 文件，便于备份或迁移。",
     "en": "Export current settings to a JSON file for backup/migration."

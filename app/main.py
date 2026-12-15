@@ -76,6 +76,8 @@ from ui.icons import (
     emmc_u3_channel_icon,
     mipi_status_icon,
     nav_icon,
+    nav_icon_with_badge,
+    nav_icon_with_dot,
     nav_toggle_icon,
     platform_os_icon,
     success_check_icon,
@@ -86,9 +88,13 @@ from ui.boot import BootPipeline
 from ui.notify import (
     SETTING_FLASH as SETTING_NOTIFY_FLASH,
     SETTING_SOUND as SETTING_NOTIFY_SOUND,
+    SETTING_TRAY as SETTING_NOTIFY_TRAY,
     Notifier,
 )
 from ui.splash import SplashWindow
+from ui.msg_api import AUTH_FAILED_CODES
+from ui.msg_api import api_request as _msg_api_request
+from ui.save_target import ask_save_target
 from ui.theme import apply_app_theme
 from ui.tooltips import attach_bubble_filter, apply_tip, install_tooltip_style, reapply_bound_tip, tip_text
 # Deferred import: web_platform / file_graph.page pull QtWebEngine (heavy cold start).
@@ -142,7 +148,7 @@ APP_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "uavrc_logo.png")
 MIPI_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "mipi_tester.ico")
 EMMC_U3_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "emmc_u3_plus.png")
 APP_NAME = "UAVRC EMMC UFS Tool"
-APP_VERSION = "1.2.27"
+APP_VERSION = "1.2.28"
 # Must match installer.iss AppMutex (no Global\ prefix). Kept for Setup CloseApplications / AppMutex.
 APP_MUTEX_NAME = "UAVRC_EMMC_UFS_Tool"
 # Windows 单实例的本地套接字名：第二个实例把 uavrc:// 深链转发给常驻实例后退出。
@@ -2072,6 +2078,9 @@ class HexViewPage(QtWidgets.QWidget):
         self._find_pattern_ci = False
         self._find_seq = 0
         self._search_busy = False
+        # 扇区读取序号：后台读完成时若已切分区/换盘，旧结果必须丢弃。
+        self._reload_seq = 0
+        self._reload_busy = False
         self._gpt_poll = QtCore.QTimer(self)
         self._gpt_poll.setInterval(400)
         self._gpt_poll.timeout.connect(self._on_gpt_poll)
@@ -3056,44 +3065,62 @@ class HexViewPage(QtWidgets.QWidget):
             return
 
         # Read back the whole span and compare, so a silent partial write is caught here
-        # rather than on the next boot.
-        try:
-            check = self._read_target_range(span_start, span_len)
-        except Exception as e:
-            check = b""
-            host.append_log(host._t(f"回读失败：{e}", f"Read-back failed: {e}"))
-        if check != new_data:
-            QtWidgets.QMessageBox.warning(
-                host,
-                host._t("回读不一致", "Read-back Mismatch"),
-                host._t(
-                    f"写入已执行，但回读内容与预期不一致。\n原始数据备份：\n{backup_path}",
-                    f"The write ran but the read-back does not match.\nOriginal backup:\n{backup_path}",
-                ),
-            )
+        # rather than on the next boot. 设备回读放后台线程：拔盘时会卡在驱动里。
+        def _verify(check, err) -> None:
+            if err is not None:
+                host.append_log(host._t(f"回读失败：{err}", f"Read-back failed: {err}"))
+                check = b""
+            if check != new_data:
+                QtWidgets.QMessageBox.warning(
+                    host,
+                    host._t("回读不一致", "Read-back Mismatch"),
+                    host._t(
+                        f"写入已执行，但回读内容与预期不一致。\n原始数据备份：\n{backup_path}",
+                        f"The write ran but the read-back does not match.\nOriginal backup:\n{backup_path}",
+                    ),
+                )
+                host.append_log(
+                    host._t(
+                        f"{label} 全部替换回读不一致，可用备份恢复：{backup_path}",
+                        f"{label} replace-all read-back mismatch; restore from {backup_path}",
+                    )
+                )
+                self.reload_sector()
+                return
+
             host.append_log(
                 host._t(
-                    f"{label} 全部替换回读不一致，可用备份恢复：{backup_path}",
-                    f"{label} replace-all read-back mismatch; restore from {backup_path}",
+                    f"{label} 全部替换完成：{done_count} 处，回读校验通过。",
+                    f"{label} replace-all done: {done_count} hit(s), read-back verified.",
                 )
             )
+            # Rescan so the operator sees the new state instead of stale highlights.
+            self._find_hits = []
+            self._find_active = -1
+            self._find_seq += 1
             self.reload_sector()
+            self._set_find_status(
+                host._t(f"已替换 {done_count} 处", f"Replaced {done_count} hit(s)"), "ok"
+            )
+
+        if self._mode == HEX_MODE_FILE:
+            try:
+                _verify(self._read_target_range(span_start, span_len), None)
+            except Exception as e:  # noqa: BLE001
+                _verify(b"", e)
             return
 
-        host.append_log(
-            host._t(
-                f"{label} 全部替换完成：{done_count} 处，回读校验通过。",
-                f"{label} replace-all done: {done_count} hit(s), read-back verified.",
-            )
-        )
-        # Rescan so the operator sees the new state instead of stale highlights.
-        self._find_hits = []
-        self._find_active = -1
-        self._find_seq += 1
-        self.reload_sector()
-        self._set_find_status(
-            host._t(f"已替换 {done_count} 处", f"Replaced {done_count} hit(s)"), "ok"
-        )
+        def _work():
+            try:
+                return self._read_target_range(span_start, span_len), None
+            except Exception as e:  # noqa: BLE001
+                return b"", e
+
+        def _done(res, _err, _th):
+            check, err = res if isinstance(res, tuple) else (b"", None)
+            _verify(check, err)
+
+        self._host._run_in_thread(_work, _done)
 
     def _write_target_span(self, start: int, new_data: bytes, backup_path: str, tmp_path: str) -> bool:
         """Write ``new_data`` at target-relative ``start`` (partition via gpt_tool, file direct)."""
@@ -3510,7 +3537,12 @@ class HexViewPage(QtWidgets.QWidget):
             return
         self.goto_sector(val)
 
-    def reload_sector(self) -> None:
+    def reload_sector(self, on_done=None) -> None:
+        """Reload the current sector; ``on_done(data)`` runs after the read lands.
+
+        设备读在后台线程（拔盘后会卡在驱动里，不能堵 UI），所以需要结果的调用方
+        （写回后的回读校验）必须用回调，而不是紧接着读 ``_sector_data``。
+        """
         if not self._has_target():
             self._sector_data = b""
             self.grid.set_data(b"", 0)
@@ -3522,6 +3554,8 @@ class HexViewPage(QtWidgets.QWidget):
                 msg_en = "Select a device partition first." if self._part is None else "Partition size is unavailable."
             self.lb_info.setText(self._host._t(msg_zh, msg_en))
             self._refresh_actions()
+            if on_done is not None:
+                on_done(self._sector_data)
             return
 
         total_bytes = self._target_total_bytes()
@@ -3533,18 +3567,58 @@ class HexViewPage(QtWidgets.QWidget):
             self.le_sector.setText(str(self._sector))
         length = min(DISK_SECTOR_SIZE, max(0, total_bytes - rel))
         offset = self._absolute_offset()
-        try:
-            # Route through the shared reader so raw-device alignment is handled in
-            # one place: a partition starting mid-sector would otherwise seek to an
-            # unaligned offset and fail with EINVAL.
-            data = self._read_target_range(rel, length)
-        except Exception as e:
-            self._sector_data = b""
-            self.grid.set_data(b"", offset)
-            self.lb_info.setText(self._host._t(f"读取失败：{e}", f"Read failed: {e}"))
-            self._host.append_log(self._host._t(f"十六进制读取失败：{e}", f"Hex read failed: {e}"))
-            self._refresh_actions()
+
+        if self._mode == HEX_MODE_FILE:
+            # 本地文件是普通读，毫秒级；不需要线程。
+            try:
+                data = self._read_target_range(rel, length)
+            except Exception as e:
+                self._show_read_error(e, offset)
+                if on_done is not None:
+                    on_done(b"")
+                return
+            self._apply_sector_data(data, offset, total_bytes)
+            if on_done is not None:
+                on_done(data)
             return
+
+        # 设备读：拔盘/半拔盘时 open/read 会卡在驱动的 Pending I/O 上没有超时，
+        # 在 UI 线程上做就是整个界面「未响应」。放到后台线程，并用序号丢弃过期结果。
+        self._reload_seq += 1
+        seq = self._reload_seq
+        self._reload_busy = True
+
+        def _work():
+            try:
+                return self._read_target_range(rel, length), None
+            except Exception as e:  # noqa: BLE001
+                return None, e
+
+        def _done(res, _err, _th):
+            self._reload_busy = False
+            if seq != self._reload_seq:
+                return  # 已经切到别的分区/磁盘，结果作废
+            data, err = res if isinstance(res, tuple) else (None, None)
+            if err is not None:
+                self._show_read_error(err, offset)
+                if on_done is not None:
+                    on_done(b"")
+                return
+            data = data or b""
+            self._apply_sector_data(data, offset, total_bytes)
+            if on_done is not None:
+                on_done(data)
+
+        self._host._run_in_thread(_work, _done)
+
+    def _show_read_error(self, e: Exception, offset: int) -> None:
+        self._sector_data = b""
+        self.grid.set_data(b"", offset)
+        self.lb_info.setText(self._host._t(f"读取失败：{e}", f"Read failed: {e}"))
+        self._host.append_log(self._host._t(f"十六进制读取失败：{e}", f"Hex read failed: {e}"))
+        self._refresh_actions()
+
+    def _apply_sector_data(self, data: bytes, offset: int, total_bytes: int) -> None:
         self._sector_data = data
         self.grid.set_data(data, offset)
         self._fit_grid_to_viewport()
@@ -3662,31 +3736,33 @@ class HexViewPage(QtWidgets.QWidget):
             if not self._write_partition_range(offset, new_data, backup_path, tmp_path):
                 return
 
-        self.reload_sector()
-        if self._sector_data == new_data:
-            host.append_log(
-                host._t(
-                    f"{label} 扇区 {self._sector} 写回并校验通过。",
-                    f"{label} sector {self._sector} written and verified.",
+        def _verify(readback: bytes) -> None:
+            if readback == new_data:
+                host.append_log(
+                    host._t(
+                        f"{label} 扇区 {self._sector} 写回并校验通过。",
+                        f"{label} sector {self._sector} written and verified.",
+                    )
                 )
-            )
-            self.grid.accept_changes()
-        else:
-            host.append_log(
-                host._t(
-                    f"{label} 扇区 {self._sector} 回读不一致，可用备份恢复：{backup_path}",
-                    f"{label} sector {self._sector} read-back mismatch; restore from {backup_path}",
+                self.grid.accept_changes()
+            else:
+                host.append_log(
+                    host._t(
+                        f"{label} 扇区 {self._sector} 回读不一致，可用备份恢复：{backup_path}",
+                        f"{label} sector {self._sector} read-back mismatch; restore from {backup_path}",
+                    )
                 )
-            )
-            QtWidgets.QMessageBox.warning(
-                host,
-                host._t("回读不一致", "Read-back Mismatch"),
-                host._t(
-                    f"写入已执行，但回读内容与预期不一致。\n原始数据备份：\n{backup_path}",
-                    f"The write ran but the read-back does not match.\nOriginal backup:\n{backup_path}",
-                ),
-            )
-        self._refresh_actions()
+                QtWidgets.QMessageBox.warning(
+                    host,
+                    host._t("回读不一致", "Read-back Mismatch"),
+                    host._t(
+                        f"写入已执行，但回读内容与预期不一致。\n原始数据备份：\n{backup_path}",
+                        f"The write ran but the read-back does not match.\nOriginal backup:\n{backup_path}",
+                    ),
+                )
+            self._refresh_actions()
+
+        self.reload_sector(on_done=_verify)
 
     def _write_file_range(self, offset: int, new_data: bytes, backup_path: str) -> bool:
         """Write bytes into the local file in place; never grows the file."""
@@ -4896,6 +4972,8 @@ class Worker(QtCore.QObject):
 # fail-fast（Windows 上 0xC0000409）。这里用模块级列表持有，并在退出路径上
 # 显式等待，保证线程先结束、再销毁。
 _HOST_BG_JOBS: List[Dict[str, Any]] = []
+# 已结束但线程还没退出的作业：由 UI 定时器回收，避免在 UI 线程 wait() 卡住。
+_PENDING_BG_RELEASE: List[Dict[str, Any]] = []
 _BG_JOBS_GUARD_INSTALLED = False
 
 
@@ -5613,6 +5691,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings = QtCore.QSettings("EMMC_UFS_TOOL", "MVP")
         # 后台提醒（任务栏闪烁 + 差异化提示音）：只在前台之后打扰用户。
         self._notifier = Notifier(self, self._settings)
+        self._tray_icon: Optional[QtWidgets.QSystemTrayIcon] = None
+        self._setup_tray_icon()
         self._update_check_finished.connect(self._on_update_check_finished)
         self._session_expired.connect(self._on_session_expired_ui)
         self._update_dl_progress.connect(self._on_update_dl_progress)
@@ -5841,11 +5921,14 @@ class MainWindow(QtWidgets.QMainWindow):
             "QPushButton:hover { background:#F3F4F6; border-radius:6px; }"
             "QPushButton:pressed { background:#E5E7EB; border-radius:6px; }"
         )
-        self._msg_unread_label = QtWidgets.QLabel("0", self.btn_messages)
+        # 铃铛只用一个小红点，不显示数字：全局提示只回答「有没有」，
+        # 具体数量在抽屉里分类展示。数量仍写进 tooltip，不丢信息。
+        self._msg_unread_label = QtWidgets.QLabel("", self.btn_messages)
+        self._msg_unread_label.setFixedSize(8, 8)
         self._msg_unread_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self._msg_unread_label.setStyleSheet(
-            "background:#DC2626; color:#FFFFFF; border-radius:8px; min-width:16px; max-width:22px;"
-            " font-size:10px; font-weight:700; padding:0 4px;"
+            "background:#DC2626; border-radius:4px; min-width:8px; max-width:8px;"
+            " min-height:8px; max-height:8px;"
         )
         self._msg_unread_label.setVisible(False)
         self.btn_messages.clicked.connect(self._on_click_messages_btn)
@@ -6501,7 +6584,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return self._host_ctx_for_messages()
 
         self._friends_page: "FriendsPage | None" = None
-        self._msg_unread = {"system": 0, "peer": 0}
+        self._msg_unread = {"system": 0, "peer": 0, "friend": 0}
         # 消息抽屉（铃铛点出）
         from ui.messages_page import MessagesDrawer
         self._msg_drawer = MessagesDrawer(
@@ -6694,6 +6777,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._session_poll_timer.setInterval(self._client_session_poll_ms)
         self._session_poll_timer.timeout.connect(self._poll_online_session)
         self._session_poll_timer.start()
+        # 实时通道断开后的自动重连（指数退避）：SSEClient 回收线程后只能由这里再启动。
+        self._sse_restart_attempt = 0
+        self._sse_restart_timer = QtCore.QTimer(self)
+        self._sse_restart_timer.setSingleShot(True)
+        self._sse_restart_timer.timeout.connect(self._on_sse_restart_timer)
         self._device_conn_poll_timer = QtCore.QTimer(self)
         self._device_conn_poll_timer.setInterval(15000)
         self._device_conn_poll_timer.timeout.connect(self._poll_device_connection_state)
@@ -6810,11 +6898,41 @@ class MainWindow(QtWidgets.QMainWindow):
             self,
             cloud_ops_fn=self._file_graph_cloud_action,
             share_ops_fn=self._file_graph_share_action,
+            open_chat_fn=self._open_chat_with_peer,
         )
         old = self._file_graph_placeholder
         self._swap_stack_page(old, page, activate=activate)
         self._file_graph_placeholder = None  # type: ignore[assignment]
         self._file_graph_page = page
+
+    def _open_chat_with_peer(self, peer_id: str) -> None:
+        """切到好友页并打开某位好友的聊天（文件图谱「查看分享记录」用）。
+
+        先确保好友页存在（懒加载），再把左侧导航切到「好友」并选中该好友。
+        """
+        pid = str(peer_id or "").strip()
+        if not pid:
+            return
+        self._ensure_friends_page()
+        page = self._friends_page
+        if page is None:
+            return
+        # 走导航列表而不是顶栏铃铛：铃铛打开的是消息抽屉，不是好友页。
+        nav = getattr(self, "nav", None)
+        if nav is not None:
+            for row in range(nav.count()):
+                item = nav.item(row)
+                if item is not None and item.data(QtCore.Qt.UserRole) == "messages":
+                    nav.setCurrentRow(row)
+                    break
+        try:
+            self.stack.setCurrentWidget(page)
+        except Exception:
+            pass
+        try:
+            page.select_friend({"peer_id": pid})
+        except Exception:
+            traceback.print_exc()
 
     def _ensure_friends_page(self, *, activate: bool = False) -> None:
         if self._friends_page is not None:
@@ -6838,13 +6956,56 @@ class MainWindow(QtWidgets.QMainWindow):
         # blindly used to delete whichever page happened to sit there.
         self.stack.addWidget(page)
         self._friends_page = page
+        # 聊天记录默认在本地：先把本地库交给好友页，再做一次性历史导入。
+        try:
+            history = self._ensure_chat_history()
+            if history is not None:
+                page.set_history_service(history)
+                from ui.qt_dispatch import to_ui_thread
+
+                history.import_from_server_once(
+                    lambda method, path, payload=None: _msg_api_request(
+                        self._host_ctx_for_messages(), method, path, payload
+                    ),
+                    dispatch=to_ui_thread,
+                )
+        except Exception as e:  # noqa: BLE001
+            print(f"[CHAT] local history unavailable: {type(e).__name__}: {e}", flush=True)
         if getattr(self, "_sse_client", None) is not None:
             try:
-                self._sse_client.message_received.connect(page.refresh)
+                # 接 receive_message（内部再更新左栏），不能只接 refresh：
+                # 只 refresh 时当前会话收不到实时消息，得手动切换好友才刷新。
+                self._sse_client.message_received.connect(page.receive_message)
+            except Exception:
+                pass
+            try:
+                self._sse_client.presence_changed.connect(page.receive_presence)
             except Exception:
                 pass
         if activate:
             self.stack.setCurrentWidget(page)
+
+    def _ensure_chat_history(self):
+        """本地聊天库（惰性单例）：``<USER_DATA_DIR>/config/chat.db``。"""
+        history = getattr(self, "_chat_history", None)
+        if history is not None:
+            return history
+        from chat.history_service import HistoryService
+        from chat.local_store import get_store
+
+        cfg_dir = os.path.join(USER_DATA_DIR, "config")
+        os.makedirs(cfg_dir, exist_ok=True)
+        store = get_store(os.path.join(cfg_dir, "chat.db"))
+        history = HistoryService(store)
+        # 订阅通知要从后台线程回到 UI 线程，否则跨线程刷新控件会崩。
+        try:
+            from ui.qt_dispatch import to_ui_thread
+
+            history.set_dispatch(to_ui_thread)
+        except Exception:
+            pass
+        self._chat_history = history
+        return self._chat_history
 
     def _host_ctx_for_messages(self) -> Dict[str, Any]:
         return {
@@ -6865,7 +7026,14 @@ class MainWindow(QtWidgets.QMainWindow):
             "cloud_upload": self._friends_cloud_upload,
             "cloud_delete": self._friends_cloud_delete,
             "cloud_copy_from_share": self._friends_cloud_copy_from_share,
+            "share_download": self._friends_share_download,
+            "show_my_shares": self._show_my_shares,
             "pick_cloud_objects": self._friends_pick_cloud_objects,
+            "cloud_entity_names": self._friends_entity_names,
+            # 「设备档案」按钮：选一个档案，按分享卡片发给好友（不再拼全部档案的文字）。
+            "device_archives": self._friends_device_entities,
+            "resolve_entity_share": self._graph_resolve_vault_ref,
+            "entity_type_label": self._cloud_entity_type_label,
             "upload_file": self._friends_upload_file,
         }
 
@@ -6914,6 +7082,169 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.append_log(self._t(f"已下载到：{dest}", f"Downloaded to: {dest}"))
         self._refresh_friends_page()
+
+    def _ask_open_folder(self, path: str) -> None:
+        """下载完成后问一句「打开所在文件夹」，省得用户自己去翻目录。"""
+        folder = os.path.dirname(os.path.abspath(path)) if path else ""
+        if not folder:
+            return
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle(self._t("下载完成", "Download complete"))
+        box.setText(self._t(f"已保存到：\n{path}", f"Saved to:\n{path}"))
+        box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+        open_btn = box.addButton(self._t("打开所在文件夹", "Open folder"), QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(self._t("关闭", "Close"), QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            try:
+                if os.name == "nt":
+                    os.startfile(folder)  # type: ignore[attr-defined]
+                else:
+                    import subprocess
+
+                    subprocess.Popen(["xdg-open", folder])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _show_my_shares(self) -> None:
+        """头栏「我分享的」：列出我发出的云端分享（数据来自本地聊天库）。"""
+        from ui.my_shares import MySharesDialog
+
+        history = self._ensure_chat_history()
+        my_id = self._auth_user_id or ""
+        try:
+            rows = history.list_shares(my_id)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("读取失败", "Load failed"), str(e)
+            )
+            return
+        # 对方显示名：好友列表里的备注/昵称优先，退化成 id。
+        peer_names: Dict[str, str] = {}
+        try:
+            for f in (getattr(self._friends_page, "_friends", None) or []):
+                key = str(f.get("peer_id") or f.get("peer_email") or "")
+                if key:
+                    peer_names[key] = str(
+                        f.get("remark") or f.get("display_name") or f.get("email") or key
+                    )
+        except Exception:
+            peer_names = {}
+
+        def _open_chat(peer_id: str) -> None:
+            if not peer_id:
+                return
+            payload = {"peer_id": peer_id, "peer_email": peer_names.get(peer_id, "")}
+            self._open_chat_dialog(payload)
+
+        def _reshare(ref_id: str, title: str) -> None:
+            fp = getattr(self, "_friends_page", None)
+            if fp is None:
+                return
+            targets = fp._ask_share_targets(title or ref_id)
+            for peer_key in targets:
+                fp._send_peer_message(
+                    kind="share_archive",
+                    body=title or ref_id,
+                    file_ref=f"vault:{ref_id}",
+                    extra={"title": title or ref_id},
+                    peer_key=peer_key,
+                )
+
+        def _copy(ref_id: str, _title: str) -> None:
+            QtWidgets.QApplication.clipboard().setText(f"vault:{ref_id}")
+            self.append_log(self._t(f"已复制引用：vault:{ref_id}", f"Copied reference: vault:{ref_id}"))
+
+        dlg = MySharesDialog(
+            rows=rows,
+            t_fn=self._t,
+            peer_names=peer_names,
+            on_open_chat=_open_chat,
+            on_reshare=_reshare,
+            on_copy_ref=_copy,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _friends_share_download(self, row: dict) -> None:
+        """把好友分享的对象下载到本地下载目录，完成后可直接打开所在文件夹。
+
+        与 ``_friends_cloud_download`` 的区别：那个只能下自己的引用，好友的 ref
+        走 ``download_shared_ref``（按分享消息授权），不占自己配额。
+        """
+        row = row or {}
+        ref_id = str(row.get("ref_id") or "")
+        if not ref_id:
+            return
+        if not self._cloud_require_login():
+            return
+        title = str(row.get("title") or ref_id)
+        base = self._download_dir()
+        try:
+            os.makedirs(base, exist_ok=True)
+        except Exception:
+            base = WORKSPACE_DIR
+        # 直接落到下载目录（设置里可改），不再每次都弹目录选择：接收文件是高频动作。
+        dest = _unique_path(os.path.join(base, os.path.basename(title) or ref_id))
+        client = self._cloud_client()
+
+        def _work(progress_cb=None):
+            def _pc(done: int, total: int) -> None:
+                if progress_cb is not None:
+                    progress_cb(done, total, os.path.basename(dest), done, total)
+
+            return client.download_shared_ref(ref_id, dest, progress_cb=_pc)
+
+        try:
+            self._cloud_run_with_progress(
+                self._t("下载好友分享的文件", "Download shared file"), _work, mode="download"
+            )
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), str(e)
+            )
+            return
+        self.append_log(self._t(f"已下载到：{dest}", f"Downloaded to: {dest}"))
+        self._record_share_receipt(row, "download")
+        self._ask_open_folder(dest)
+
+    def _record_share_receipt(self, row: dict, action: str) -> None:
+        """记下「我已下载 / 已保存」，并告诉服务端（发送方才能看到回执）。
+
+        本地先记：即使上报失败，我自己的卡片也显示已下载，不会每次刷新都变回
+        「未下载」。服务端上报失败只写日志，不打断用户手里的操作。
+        """
+        row = row or {}
+        mid = str(row.get("message_id") or "")
+        if not mid:
+            return
+        act = str(action or "").strip().lower()
+        if act not in {"download", "save"}:
+            return
+        peer = str(row.get("peer_id") or "")
+        history = self._ensure_chat_history()
+        if history is not None:
+            try:
+                history.add_receipt(mid, act, peer_id=peer)
+            except Exception:
+                pass
+        try:
+            self._cloud_client().report_share_receipt(mid, act)
+        except Exception as e:  # noqa: BLE001
+            self.append_log(
+                self._t(f"[回执] 上报失败：{e}", f"[Receipt] report failed: {e}")
+            )
+        page = getattr(self, "_friends_page", None)
+        if page is not None:
+            try:
+                page.refresh_receipt(mid, act)
+            except Exception:
+                pass
 
     def _friends_upload_local_paths(self, paths: List[str]) -> int:
         """把本地文件逐个传进个人云空间，返回成功数。"""
@@ -6984,7 +7315,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_friends_page()
 
     def _friends_pick_cloud_objects(self) -> List[dict]:
-        """给「分享云端镜像」用：列出个人云空间里的活跃引用。"""
+        """给「分享云端镜像」用：列出个人云空间里的活跃引用。
+
+        每行都带上 ``entity_id`` 与 ``created_at``：选择器要支持「按设备」筛选
+        和「按创建时间」排序，缺字段就只能退化成一份纯文件名列表。
+        """
         if not self._cloud_require_login():
             return []
         try:
@@ -6997,15 +7332,45 @@ class MainWindow(QtWidgets.QMainWindow):
             ref_id = str(it.get("ref_id") or obj.get("object_id") or "")
             if not ref_id:
                 continue
+            logical_path = str(it.get("logical_path") or "")
             out.append(
                 {
                     "ref_id": ref_id,
-                    "title": str(it.get("display_name") or it.get("logical_path") or ref_id),
+                    "title": str(it.get("display_name") or logical_path or ref_id),
                     "size_bytes": int(obj.get("size_bytes") or it.get("size_bytes") or 0),
                     "file_count": 1,
+                    "entity_id": str(it.get("entity_id") or ""),
+                    "created_at": str(it.get("created_at") or obj.get("created_at") or ""),
+                    # 同名文件靠这两项区分：路径给出上下文，指纹是内容摘要。
+                    "logical_path": logical_path,
+                    "fingerprint": str(it.get("fingerprint") or obj.get("sha256") or ""),
                 }
             )
         return out
+
+    def _friends_device_entities(self) -> List[Dict[str, Any]]:
+        """文件图谱里的设备档案（entity）列表，按最近更新排序。
+
+        这里的「设备」指图谱中的**设备档案**，不是此刻插着的物理磁盘：
+        一个档案可以聚合多块硬盘、多次导出与备份的文件。好友页的
+        「设备 / 关联设备 / 按设备筛选」全都以它为准。
+        """
+        store = getattr(self, "_file_graph_store", None)
+        if store is None:
+            return []
+        try:
+            return list(store.list_entities("") or [])
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _friends_entity_names(self) -> Dict[str, str]:
+        """entity_id → 设备档案名，供云端选择器「按设备档案」分组显示。"""
+        names: Dict[str, str] = {}
+        for ent in self._friends_device_entities():
+            eid = str(ent.get("id") or "")
+            if eid:
+                names[eid] = str(ent.get("name") or eid[:8])
+        return names
 
     def _friends_upload_file(self, path: str) -> str:
         """好友页发本地文件前先传云端，返回 ref_id（失败返回空串）。"""
@@ -7032,13 +7397,32 @@ class MainWindow(QtWidgets.QMainWindow):
         title = str(row.get("title") or ref_id or entity_id)
         size_text = str(row.get("size_text") or "")
         detail = f"{title}" + (f"（{size_text}）" if size_text else "")
+        # 保存到哪儿：作为单独文件，还是挂到自己的某个设备档案下。
+        try:
+            entity_names = self._friends_entity_names()
+        except Exception:
+            entity_names = {}
+        target = ask_save_target(self, entity_names=entity_names, t_fn=self._t, title=detail)
+        if target is None:
+            return
+        if not target:
+            return
+        target_entity_id = str(target.get("target_entity_id") or "")
+        where = (
+            self._t(
+                f"关联到设备档案「{entity_names.get(target_entity_id, target_entity_id)}」",
+                f'linked to device archive "{entity_names.get(target_entity_id, target_entity_id)}"',
+            )
+            if target_entity_id
+            else self._t("作为单独文件保存", "saved as a standalone file")
+        )
         ans = QtWidgets.QMessageBox.question(
             self,
             self._t("保存到我的云盘", "Save to my cloud"),
             self._t(
-                f"将把「{detail}」复制到你的云空间。\n\n"
+                f"将把「{detail}」复制到你的云空间（{where}）。\n\n"
                 "复制在服务端完成，不消耗你的下载/上传流量；但副本会占用你的云空间配额。继续？",
-                f'Copy "{detail}" into your cloud space?\n\n'
+                f'Copy "{detail}" into your cloud space ({where})?\n\n'
                 "The copy happens server-side, so it uses no download/upload bandwidth, "
                 "but the copy counts against your cloud quota. Continue?",
             ),
@@ -7049,7 +7433,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         client = self._cloud_client()
         try:
-            res = client.copy_from_share(ref_id=ref_id, entity_id=entity_id)
+            res = client.copy_from_share(
+                ref_id=ref_id,
+                entity_id=entity_id,
+                target_entity_id=target_entity_id,
+                display_name=title,
+            )
         except CloudSyncError as e:
             QtWidgets.QMessageBox.warning(
                 self, self._t("保存失败", "Save failed"), f"{e.code}: {e.message}"
@@ -7067,6 +7456,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"Saved {count} object(s) to your cloud (server-side copy, no bandwidth).",
             )
         )
+        self._record_share_receipt(row, "save")
         self._refresh_friends_page()
 
     def _refresh_friends_page(self) -> None:
@@ -7098,14 +7488,14 @@ class MainWindow(QtWidgets.QMainWindow):
             lang_zh=lambda: self._lang == LANG_ZH,
             t_fn=self._t,
             parent=self,
+            # 不传 history 的话弹窗会退回 HTTP 读服务端，而内嵌面板读本地库：
+            # 两边各读一份，内容自然对不上（用户反馈「仅弹窗有内容」）。
+            history=self._ensure_chat_history(),
         )
         if key:
             self._open_chats[key] = dlg
-        if getattr(self, "_sse_client", None) is not None:
-            try:
-                self._sse_client.message_received.connect(dlg.on_sse_event)
-            except Exception:
-                pass
+        # 不在这里直连 message_received：_on_sse_event 已经统一转发给所有打开的
+        # 会话，再直连一次同一条消息就会上屏两遍。
         dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.read_done.connect(self._sync_messages_unread)
         dlg.destroyed.connect(lambda _=None, k=key: self._open_chats.pop(k, None))
@@ -7125,6 +7515,24 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.show()
 
+
+    def _setup_tray_icon(self) -> None:
+        """建一个常驻托盘图标，只用来弹气泡通知（不接管最小化到托盘）。
+
+        没有托盘区域（部分 Linux/远程桌面）时静默跳过：提醒还有任务栏闪烁与提示音，
+        不能因为托盘不可用就整体失效。
+        """
+        try:
+            if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            icon = QtGui.QIcon(APP_ICON_PATH) if os.path.exists(APP_ICON_PATH) else self.windowIcon()
+            tray = QtWidgets.QSystemTrayIcon(icon, self)
+            tray.setToolTip(APP_NAME)
+            tray.show()
+            self._tray_icon = tray
+            self._notifier.set_tray(tray)
+        except Exception:
+            self._tray_icon = None
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         super().changeEvent(event)
@@ -11050,9 +11458,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
 
     def _try_refresh_access_token(self) -> bool:
-        """Refresh access JWT via refresh_token. Returns True if a new access token was stored."""
+        """兼容包装：只关心「有没有拿到新令牌」的旧调用点用这个。"""
+        return self._refresh_access_token() == "ok"
+
+    def _refresh_access_token(self) -> str:
+        """续期 access JWT，返回 ``"ok" | "auth_failed" | "network_failed"``。
+
+        为什么要区分：以前一律返回 bool，失败就当成「登录失效」，于是**断网**
+        也会清掉登录并弹「登录已过期」。只有服务端明确说令牌无效才算 auth_failed；
+        网络问题应该等下次重试。
+        """
         if not getattr(self, "_auth_refresh_token", ""):
-            return False
+            return "auth_failed"
         try:
             r = self._api_request(
                 "POST",
@@ -11062,10 +11479,10 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             d = r.get("data") if isinstance(r, dict) else None
             if not isinstance(d, dict):
-                return False
+                return "auth_failed"
             tok = str(d.get("access_token") or "").strip()
             if not tok:
-                return False
+                return "auth_failed"
             self._auth_access_token = tok
             if d.get("refresh_token"):
                 self._auth_refresh_token = str(d.get("refresh_token") or "")
@@ -11074,13 +11491,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._settings.setValue("auth/refresh_token", self._auth_refresh_token)
             # 续期成功：允许下一轮过期时再次提示
             self._session_expired_handled = False
-            return True
+            return "ok"
         except ApiHttpError as e:
             if e.code in {"LIC_003", "LIC_004"}:
                 self._force_logout_device_unbound()
-            return False
+                return "auth_failed"
+            if str(e.code or "") in AUTH_FAILED_CODES:
+                return "auth_failed"
+            return "network_failed"
         except Exception:
-            return False
+            return "network_failed"
 
     def _present_gift_entitlements(self, entitlements: list) -> None:
         """激活附赠礼包后提示；若应用管理面板已加载则刷新待领取。"""
@@ -11149,7 +11569,8 @@ class MainWindow(QtWidgets.QMainWindow):
             msg = str(e)
             if "AUTH_006" not in msg:
                 raise
-            if self._try_refresh_access_token():
+            outcome = self._refresh_access_token()
+            if outcome == "ok":
                 return self._api_request(
                     method,
                     path,
@@ -11157,7 +11578,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     getattr(self, "_auth_access_token", "") or "",
                     timeout=timeout,
                 )
-            self._on_session_expired()
+            if outcome == "auth_failed":
+                # 只有服务端明确说令牌无效才清登录；网络失败只把错误抛回去，
+                # 下次请求（或重连）自然会再试一次。
+                self._on_session_expired()
             raise
 
     def _on_session_expired(self) -> None:
@@ -12309,6 +12733,37 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
             raise RuntimeError(f"{e.code}: {detail[:200]}") from e
 
+    def _record_graph_share(
+        self,
+        res: Dict[str, Any],
+        *,
+        peer_id: str,
+        kind: str,
+        body: str,
+        file_ref: str,
+        extra: Dict[str, Any],
+    ) -> None:
+        """把图谱分享写进本地聊天库，并刷新好友页与已打开的弹窗。
+
+        服务端不回显发送者消息，所以本地写入是这条分享能出现在聊天记录里的
+        唯一途径；写完之后靠 HistoryService 的订阅让两个界面同时刷新。
+        """
+        data = (res or {}).get("data") if isinstance(res, dict) else None
+        msg = (data or {}).get("message") if isinstance(data, dict) else None
+        row = dict(msg or {})
+        row.setdefault("from_user", self._auth_user_id or "")
+        row.setdefault("to_user", peer_id)
+        row.setdefault("peer_id", peer_id)
+        row.setdefault("kind", kind)
+        row.setdefault("body", body)
+        row.setdefault("file_ref", file_ref)
+        row.setdefault("extra", extra)
+        try:
+            self._ensure_chat_history().append(row)
+        except Exception:  # noqa: BLE001
+            return
+        self._refresh_friends_page()
+
     def _file_graph_share_action(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """图谱侧分享入口：friends / send / create_link / list_links / revoke_link。"""
         act = (action or "").strip()
@@ -12332,7 +12787,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 return {"error": str(e)}
             body = f"{message}\n{title}".strip() if message else title
             msg_kind = "share_archive" if kind == "entity" else "file"
-            file_ref = f"vault:{extra.get('entity_id')}" if kind == "entity" else f"vault:{ref_id}"
+            # 统一成聊天窗的分享格式：优先带真实 ref（接收方才能下载/保存）。
+            # 设备档案可以只带 entity_id（后端按档案授权保存），但普通文件没有
+            # ref 就没有任何可下载的东西，与其发一条收不到内容的消息，不如先说清楚。
+            file_ref = f"vault:{ref_id}" if ref_id else ""
+            if not file_ref and msg_kind != "share_archive":
+                return {
+                    "error": self._t(
+                        "该文件还没有云端引用，无法分享",
+                        "This file has no cloud reference yet and cannot be shared",
+                    )
+                }
+            extra_payload = {k: v for k, v in extra.items() if k != "entity_id"}
+            extra_payload["title"] = title
+            if str(extra.get("entity_id") or ""):
+                extra_payload["entity_id"] = str(extra.get("entity_id") or "")
             try:
                 res = self._graph_post_json(
                     f"/messages/peer/{peer_id}",
@@ -12340,13 +12809,23 @@ class MainWindow(QtWidgets.QMainWindow):
                         "kind": msg_kind,
                         "body": body,
                         "file_ref": file_ref,
-                        "extra": {k: v for k, v in extra.items() if k != "entity_id"},
+                        "extra": extra_payload,
                     },
                 )
             except Exception as e:
                 return {"error": str(e)}
             if isinstance(res, dict) and res.get("error"):
                 return {"error": str((res.get("error") or {}).get("message") or res.get("error"))}
+            # 服务端只把消息推给收件人，图谱这边不会收到 SSE 回显：
+            # 不写本地库，这条分享就永远不出现在聊天记录里。
+            self._record_graph_share(
+                res,
+                peer_id=peer_id,
+                kind=msg_kind,
+                body=body,
+                file_ref=file_ref,
+                extra=extra_payload,
+            )
             return {"ok": True, "title": title}
 
         if act == "create_link":
@@ -12996,6 +13475,13 @@ class MainWindow(QtWidgets.QMainWindow):
         cb_notify_sound.setChecked(self._notifier.sound_enabled())
         cb_notify_flash = QtWidgets.QCheckBox()
         cb_notify_flash.setChecked(self._notifier.flash_enabled())
+        cb_notify_tray = QtWidgets.QCheckBox()
+        cb_notify_tray.setChecked(
+            self._settings.value(SETTING_NOTIFY_TRAY, True, type=bool)
+            if self._tray_icon is not None
+            else False
+        )
+        cb_notify_tray.setEnabled(self._tray_icon is not None)
         form_prefs.addWidget(
             _settings_row(
                 self._t("通知提示音", "Notification sound"),
@@ -13016,6 +13502,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 cb_notify_flash,
             )
         )
+        form_prefs.addWidget(
+            _settings_row(
+                self._t("桌面通知气泡", "Desktop notification"),
+                self._t(
+                    "窗口最小化或不在前台时，在系统托盘弹出气泡提醒（需系统支持托盘）。",
+                    "Show a tray bubble while minimized or in the background (requires a system tray).",
+                ),
+                cb_notify_tray,
+            )
+        )
         apply_tip(combo_lang, "settings_combo_lang", lang_zh=self._lang_zh())
         apply_tip(combo_update_ch, "settings_combo_update_channel", lang_zh=self._lang_zh())
         apply_tip(cb_eta, "settings_cb_eta", lang_zh=self._lang_zh())
@@ -13026,6 +13522,7 @@ class MainWindow(QtWidgets.QMainWindow):
         apply_tip(cb_auto_u3, "settings_cb_auto_probe_emmc_u3", lang_zh=self._lang_zh())
         apply_tip(cb_notify_sound, "settings_cb_notify_sound", lang_zh=self._lang_zh())
         apply_tip(cb_notify_flash, "settings_cb_notify_flash", lang_zh=self._lang_zh())
+        apply_tip(cb_notify_tray, "settings_cb_notify_tray", lang_zh=self._lang_zh())
         prefs_outer.addWidget(prefs_card)
         prefs_outer.addStretch(1)
 
@@ -13427,6 +13924,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._settings.setValue("hw/auto_probe_emmc_u3", bool(cb_auto_u3.isChecked()))
             self._settings.setValue(SETTING_NOTIFY_SOUND, bool(cb_notify_sound.isChecked()))
             self._settings.setValue(SETTING_NOTIFY_FLASH, bool(cb_notify_flash.isChecked()))
+            self._settings.setValue(SETTING_NOTIFY_TRAY, bool(cb_notify_tray.isChecked()))
             self._settings.setValue("disks/show_internal", bool(cb_show_internal.isChecked()))
             self._sync_hw_auto_probe_timers()
             self._save_ui_preferences()
@@ -13622,16 +14120,77 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_sse_state(self, state: str) -> None:
         if state == "connected":
+            self._sse_restart_attempt = 0
+            self._sse_restart_timer.stop()
             self.append_log(self._t("[消息] 已连接实时通道。", "[Messages] realtime channel connected."))
             # 断线期间的事件会丢，重连即对账一次
             self._sync_messages_unread()
+            self._sync_current_chat_from_server()
         elif state == "reconnecting":
-            pass
+            self._set_sse_indicator(False)
         elif state == "auth_expired":
             # 401 不是网络抖动：先刷新令牌，失败就清登录，否则会一直空转。
+            self._set_sse_indicator(False)
             self._recover_sse_auth()
         elif state == "stopped":
             self.append_log(self._t("[消息] 实时通道已断开。", "[Messages] realtime channel stopped."))
+            self._set_sse_indicator(False)
+            # 线程已回收（SSEClient._on_state），这里必须自己排一次重连：
+            # 否则只有重新登录或令牌续期才会再启动，消息就一直不推送。
+            self._schedule_sse_restart()
+
+    def _sync_current_chat_from_server(self) -> None:
+        """重连后补收当前会话：断线期间的对方消息不会从 SSE 重放。
+
+        只补当前打开的会话（开销小、也正是用户正在看的那一屏）；
+        其他会话在选中时各自补收（``FriendsPage._sync_peer_history`` /
+        ``ChatDialog._sync_from_server``）。
+        """
+        fp = getattr(self, "_friends_page", None)
+        peer = ""
+        try:
+            peer = fp.chat_panel.peer_key() if fp is not None else ""
+        except Exception:
+            peer = ""
+        if fp is None or not peer:
+            return
+        try:
+            fp._sync_peer_history(peer)
+        except Exception:
+            pass
+
+    def _set_sse_indicator(self, connected: bool) -> None:
+        btn = getattr(self, "btn_messages", None)
+        if btn is None:
+            return
+        try:
+            if connected:
+                btn.setProperty("sse", "on")
+            else:
+                btn.setProperty("sse", "off")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        except Exception:
+            pass
+
+    def _schedule_sse_restart(self) -> None:
+        """按指数退避（2s→30s）重连实时通道；未登录或正在关闭时不排。"""
+        if getattr(self, "_shutting_down", False) or not self._auth_access_token:
+            return
+        if getattr(self, "_sse_auth_recovering", False):
+            # 令牌刷新失败会清登录；刷新成功会自己 _start_sse_client()，别再叠一次。
+            return
+        self._sse_restart_attempt = int(getattr(self, "_sse_restart_attempt", 0)) + 1
+        delay_ms = min(30000, 2000 * (2 ** (self._sse_restart_attempt - 1)))
+        if not hasattr(self, "_sse_restart_timer") or self._sse_restart_timer is None:
+            return
+        self._sse_restart_timer.start(delay_ms)
+
+    def _on_sse_restart_timer(self) -> None:
+        self._sse_restart_timer.stop()
+        if getattr(self, "_shutting_down", False) or not self._auth_access_token:
+            return
+        self._start_sse_client()
 
     def _recover_sse_auth(self) -> None:
         """SSE 收到 401 后的恢复：后台刷新令牌，成功则重连，失败则清登录并提示。
@@ -13654,7 +14213,8 @@ class MainWindow(QtWidgets.QMainWindow):
             except ApiHttpError as e:
                 return {"error_code": str(e.code or ""), "message": str(e)}
             except Exception as e:  # noqa: BLE001
-                return {"error_code": "", "message": str(e)}
+                # 网络错误（断网 / 超时 / DNS）：不是鉴权结论，不能据此清登录
+                return {"error_code": "NET", "message": str(e)}
 
         def _done(res, err, _th):
             self._sse_auth_recovering = False
@@ -13672,7 +14232,18 @@ class MainWindow(QtWidgets.QMainWindow):
             if code in {"LIC_003", "LIC_004"}:
                 self._force_logout_device_unbound()
                 return
-            # 刷新令牌也无效：与云接口共用同一套处理（清登录 + 只提示一次）。
+            if code not in AUTH_FAILED_CODES:
+                # 网络失败 / 未知错误：只排一次重连，绝不把用户踢下线。
+                # 以前这里无条件走 _on_session_expired()，断一次网就显示「登录已过期」。
+                self.append_log(
+                    self._t(
+                        "[消息] 续期暂时失败，稍后自动重连。",
+                        "[Messages] Renewal failed temporarily; will reconnect.",
+                    )
+                )
+                QtCore.QTimer.singleShot(5000, self._start_sse_client)
+                return
+            # 刷新令牌确实无效：与云接口共用同一套处理（清登录 + 只提示一次）。
             self._on_session_expired()
 
         self._run_in_thread(_work, _done)
@@ -13686,20 +14257,39 @@ class MainWindow(QtWidgets.QMainWindow):
             self._msg_unread["peer"] = self._msg_unread.get("peer", 0) + 1
         elif evt == "system":
             self._msg_unread["system"] = self._msg_unread.get("system", 0) + 1
-        # friend_request / friend_accepted 不算消息未读：它们由好友页自己的红点表达，
-        # 以前也往 peer 上加，导致铃铛永远清不掉。
+        elif evt == "friend_request":
+            self._msg_unread["friend"] = self._msg_unread.get("friend", 0) + 1
+        # friend_accepted / friend_declined / friend_cancelled 只减不加：
+        # 它们由服务端对账收口，不做乐观 +1，否则撤回后数字降不下来。
         if evt in {"message", "system"}:
             # 后台（最小化 / 失焦）才闪烁与响铃；前台已经有角标反馈，不打扰。
             self._notifier.message()
+        elif evt == "friend_request":
+            # 好友申请有自己的音效：与「有新消息」区分开，一听就知道是要处理关系请求。
+            self._notifier.friend_request()
         self._refresh_messages_badge()
-        if evt in {"message", "system"}:
+        if evt in {"message", "system", "friend_request", "friend_accepted", "friend_declined", "friend_cancelled"}:
             self._sync_messages_unread()
+        if evt in {"friend_request", "friend_accepted", "friend_declined", "friend_cancelled"}:
+            self._refresh_friends_page()
         # 转发到好友页 / 已打开聊天 / 抽屉
         for dlg in list(getattr(self, "_open_chats", {}).values()):
             try:
                 dlg.on_sse_event(payload)
             except Exception:
                 pass
+        # 撤回 / 回执：内嵌面板不在 _open_chats 里，必须显式转给好友页，
+        # 否则弹窗撤回了、中栏还留着原文，回执也永远显示不出来。
+        if evt in {"message_recall", "message_receipt"}:
+            fp = getattr(self, "_friends_page", None)
+            if fp is not None:
+                try:
+                    if evt == "message_recall":
+                        fp.receive_recall(data)
+                    else:
+                        fp.receive_receipt(data)
+                except Exception:
+                    pass
         drawer = getattr(self, "_msg_drawer", None)
         if drawer is not None and drawer.isVisible():
             try:
@@ -13708,17 +14298,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
 
     def _refresh_messages_badge(self) -> None:
-        total = int(self._msg_unread.get("system", 0)) + int(self._msg_unread.get("peer", 0))
+        total = (
+            int(self._msg_unread.get("system", 0))
+            + int(self._msg_unread.get("peer", 0))
+            + int(self._msg_unread.get("friend", 0))
+        )
         if not hasattr(self, "_msg_unread_label"):
             return
         if total > 0:
-            self._msg_unread_label.setText(str(min(total, 99)) if total < 100 else "99+")
+            self._msg_unread_label.setToolTip(
+                self._t(f"{total} 条未读消息", f"{total} unread")
+            )
             self._msg_unread_label.setVisible(True)
-            # 把数字放在铃铛右上角
-            self._msg_unread_label.adjustSize()
-            self._msg_unread_label.move(self.btn_messages.width() - self._msg_unread_label.width() - 2, 2)
+            # 圆点固定在铃铛右上角（8×8，不带数字）
+            self._msg_unread_label.move(self.btn_messages.width() - 10, 4)
         else:
             self._msg_unread_label.setVisible(False)
+        # 导航「好友」项的角标与铃铛同源：好友申请在铃铛里只有一位数，
+        # 用户扫一眼左侧导航就知道该去哪处理。
+        self._refresh_nav_badges()
 
     def _on_click_messages_btn(self) -> None:
         """铃铛点击：切换抽屉。未登录时不响应。"""
@@ -13735,7 +14333,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._msg_drawer.raise_()
         # 打开抽屉先把本地角标收掉，再与服务端对账：
         # 服务端仍有未读时角标会重新出现，不会「开了抽屉还假装已读」。
-        self._msg_unread = {"system": 0, "peer": 0}
+        self._msg_unread = {"system": 0, "peer": 0, "friend": 0}
         self._refresh_messages_badge()
         self._sync_messages_unread()
 
@@ -13764,6 +14362,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._msg_unread = {
                     "system": int(data.get("system_unread") or 0),
                     "peer": int(data.get("peer_unread_conversations") or 0),
+                    # 旧后端没有这个字段：按 0 处理，不能让整块对账失败。
+                    "friend": int(data.get("friend_requests_incoming") or 0),
                 }
             except (TypeError, ValueError):
                 return
@@ -14727,9 +15327,30 @@ class MainWindow(QtWidgets.QMainWindow):
     def _poll_online_session(self):
         if not self._auth_access_token:
             return
-        try:
-            res = self._api_request("GET", "/licenses/current", None, self._auth_access_token, timeout=15)
-            data = res.get("data", {}) or {}
+        if getattr(self, "_session_poll_busy", False):
+            # 上次还在等网络（最长 15s）就不要叠加请求。
+            return
+        self._session_poll_busy = True
+        token = str(self._auth_access_token or "")
+
+        def _work():
+            try:
+                return self._api_request("GET", "/licenses/current", None, token, timeout=15), None
+            except RuntimeError as e:
+                return None, e
+
+        def _done(res, _err, _th):
+            self._session_poll_busy = False
+            if res is None:
+                return
+            payload, err = res
+            if err is not None:
+                # 错误处理（含刷新令牌）仍在 UI 线程，但它只对具体错误码发请求。
+                if self._handle_license_http_error(err, allow_refresh=True):
+                    return
+                # 网络异常：保留本地登录，等待下次轮询或用户手动查询
+                return
+            data = payload.get("data", {}) or {}
             self._sync_license_from_api_data(data)
             if not self._check_device_bound_or_logout(data):
                 return
@@ -14737,10 +15358,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._save_auth_state()
             self._refresh_auth_account_button()
             self._refresh_action_buttons_by_state()
-        except RuntimeError as e:
-            if self._handle_license_http_error(e, allow_refresh=True):
-                return
-            # 网络异常：保留本地登录，等待下次轮询或用户手动查询
+
+        self._run_in_thread(_work, _done)
 
     def _startup_revalidate_session(self):
         if not self._auth_access_token:
@@ -19134,7 +19753,29 @@ class MainWindow(QtWidgets.QMainWindow):
         # 导航键 `messages` 现在表示「好友」页；其字形必须是双人图标，
         # 不能与顶栏铃铛（消息中心抽屉）共用铃铛，否则两处入口看起来是同一个功能。
         glyph = "friends" if key == "messages" else key
-        return _main_nav_monochrome_icon(glyph, self.nav.iconSize().width(), selected=False)
+        icon = _main_nav_monochrome_icon(glyph, self.nav.iconSize().width(), selected=False)
+        if key == "messages":
+            # 好友申请用一个小红点提示「有东西要处理」，不显示数字：
+            # 顶栏铃铛已经是圆点，两处保持同一套语言。
+            n = int((getattr(self, "_msg_unread", {}) or {}).get("friend", 0) or 0)
+            if n > 0:
+                icon = nav_icon_with_dot(icon, size=self.nav.iconSize().width())
+        return icon
+
+    def _refresh_nav_badges(self) -> None:
+        """角标变化后就地重画导航图标（不重建列表，保留选中与滚动位置）。"""
+        nav = getattr(self, "nav", None)
+        if nav is None:
+            return
+        for i in range(nav.count()):
+            it = nav.item(i)
+            if it is None:
+                continue
+            key = str(it.data(QtCore.Qt.UserRole) or "")
+            if key != "messages":
+                continue
+            it.setIcon(self._nav_icon_for_key(key))
+        nav.viewport().update()
 
     def _selected_nav_key(self) -> Optional[str]:
         row = self.nav.currentRow()
@@ -19655,6 +20296,23 @@ class MainWindow(QtWidgets.QMainWindow):
         tk.eta_sec = eta_sec
         self._refresh_task_queue_ui()
 
+    def _release_pending_bg_jobs(self) -> None:
+        """回收已结束的后台作业（线程真正退出后才移除引用）。"""
+        for job in list(_PENDING_BG_RELEASE):
+            th = job.get("thread")
+            if th is not None and th.isRunning():
+                continue
+            try:
+                _PENDING_BG_RELEASE.remove(job)
+            except ValueError:
+                pass
+            try:
+                _HOST_BG_JOBS.remove(job)
+            except ValueError:
+                pass
+        if _PENDING_BG_RELEASE:
+            QtCore.QTimer.singleShot(200, self._release_pending_bg_jobs)
+
     def _run_in_thread(self, fn, done_cb):
         """Run ``fn`` on a worker thread; always invoke ``done_cb`` on the UI thread.
 
@@ -19677,15 +20335,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 except Exception:
                     traceback.print_exc()
                 finally:
-                    try:
-                        th.quit()
-                        th.wait(5000)
-                    except Exception:
-                        pass
-                    try:
-                        _HOST_BG_JOBS.remove(job)
-                    except ValueError:
-                        pass
+                    th.quit()
+                    # 不在 UI 线程上 wait()：后台线程若卡在阻塞调用（拔盘后的设备读、
+                    # 网络等），wait(5000) 就是整整 5 秒的界面冻结。快速路径仍然同步
+                    # 收尾；慢的交给轮询回收，界面立刻可用。
+                    if th.wait(50):
+                        try:
+                            _HOST_BG_JOBS.remove(job)
+                        except ValueError:
+                            pass
+                    else:
+                        _PENDING_BG_RELEASE.append(job)
+                        QtCore.QTimer.singleShot(200, self._release_pending_bg_jobs)
                     self.deleteLater()
 
         # hop 同样不挂父对象：窗口先析构时会销毁 hop 的 C++ 对象，

@@ -23,15 +23,17 @@ from PySide6 import QtCore, QtWidgets
 
 SOUND_FILES = {
     "message": "notify_message.wav",
+    "friend_request": "notify_friend_request.wav",
     "task_done": "notify_task_done.wav",
     "task_failed": "notify_task_failed.wav",
 }
 
 # 同样的声音不要连着炸：SSE 一次刷新可能连着来好几条消息。
-THROTTLE_MS = {"message": 3000, "task_done": 0, "task_failed": 0}
+THROTTLE_MS = {"message": 3000, "friend_request": 5000, "task_done": 0, "task_failed": 0}
 
 SETTING_SOUND = "notify/sound"
 SETTING_FLASH = "notify/flash"
+SETTING_TRAY = "notify/tray"
 
 
 class Notifier(QtCore.QObject):
@@ -44,6 +46,8 @@ class Notifier(QtCore.QObject):
         self._last_played: dict[str, int] = {}
         self._player: Optional[subprocess.Popen] = None
         self._player_lock = False
+        # 托盘气泡：由宿主创建 QSystemTrayIcon 后注入，没注入就只闪任务栏。
+        self._tray: Optional[Any] = None
 
     # ------------------------------------------------------------------ 开关
     def _enabled(self, key: str) -> bool:
@@ -61,6 +65,15 @@ class Notifier(QtCore.QObject):
     def flash_enabled(self) -> bool:
         return self._enabled(SETTING_FLASH)
 
+    def set_tray(self, tray: Optional[Any]) -> None:
+        """注入系统托盘图标（QSystemTrayIcon）；传 None 关闭气泡。"""
+        self._tray = tray
+
+    def tray_enabled(self) -> bool:
+        if self._tray is None:
+            return False
+        return self._enabled(SETTING_TRAY)
+
     # ------------------------------------------------------------------ 时机
     def should_alert(self) -> bool:
         """只有用户看不到界面时才提醒（最小化或不在前台）。"""
@@ -70,8 +83,12 @@ class Notifier(QtCore.QObject):
             return False
 
     # ------------------------------------------------------------------ 动作
-    def message(self) -> None:
-        self._alert("message")
+    def message(self, title: str = "") -> None:
+        self._alert("message", title=title)
+
+    def friend_request(self, title: str = "") -> None:
+        """有人加我好友：与「有新消息」用不同的音，一听就能区分要不要处理关系请求。"""
+        self._alert("friend_request", title=title)
 
     def task_finished(self, ok: bool = True) -> None:
         self._alert("task_done" if ok else "task_failed")
@@ -83,13 +100,37 @@ class Notifier(QtCore.QObject):
         except Exception:
             pass
 
-    def _alert(self, kind: str) -> None:
+    def _alert(self, kind: str, *, title: str = "") -> None:
         if not self.should_alert():
             return
         if self.flash_enabled():
             self._flash()
         if self.sound_enabled():
             self._play(kind)
+        if self.tray_enabled():
+            self._bubble(kind, title)
+
+    def _bubble(self, kind: str, title: str = "") -> None:
+        """托盘气泡通知：后台时补一条系统级提示，用户不在应用里也能看到。"""
+        tray = self._tray
+        if tray is None:
+            return
+        text = {
+            "message": ("新消息", "New message"),
+            "friend_request": ("好友申请", "Friend request"),
+            "task_done": ("任务完成", "Task finished"),
+            "task_failed": ("任务失败", "Task failed"),
+        }.get(kind, ("提醒", "Notice"))
+        head = title or text[0]
+        try:
+            tray.showMessage(
+                head,
+                text[1] if kind == "friend_request" else text[0],
+                QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+        except Exception:
+            pass
 
     def _flash(self) -> None:
         """Windows 任务栏闪烁（类似微信）；macOS 表现为 Dock 图标跳动。

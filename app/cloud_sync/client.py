@@ -140,6 +140,44 @@ class CloudSyncClient:
         progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> str:
         info = self._call("POST", "/user/cloud/vault/presign-download", {"ref_id": ref_id}, timeout=30)
+        return self._download_from_info(info, dest_path, progress_cb=progress_cb)
+
+    def download_shared_ref(
+        self,
+        ref_id: str,
+        dest_path: str,
+        *,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> str:
+        """下载**好友分享给我**的对象。
+
+        ``/user/cloud/vault/presign-download`` 只认自己名下的引用，好友的 ref
+        会 404；这里走 ``/messages/share/presign-download``（按分享消息授权），
+        不占接收方配额，也不产生副本。
+        """
+        info = self._call("POST", "/messages/share/presign-download", {"ref_id": ref_id}, timeout=30)
+        return self._download_from_info(info, dest_path, progress_cb=progress_cb)
+
+    def report_share_receipt(self, message_id: str, action: str) -> Dict[str, Any]:
+        """告诉服务端「我已下载 / 已保存」，发送方的卡片据此显示回执。
+
+        只有收件人能上报（服务端校验），失败不影响本地已记录的状态。
+        """
+        mid = str(message_id or "")
+        if not mid:
+            return {}
+        return self._call(
+            "POST", f"/messages/{mid}/receipt", {"action": str(action or "download")}, timeout=20
+        )
+
+    def _download_from_info(
+        self,
+        info: Dict[str, Any],
+        dest_path: str,
+        *,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> str:
+        info = info or {}
         url = str(info.get("download_url") or "")
         mode = str(info.get("mode") or "")
         if not url:
@@ -157,9 +195,26 @@ class CloudSyncClient:
         """Soft-delete into recycle bin (default 30 days)."""
         return self._call("DELETE", f"/user/cloud/vault/{ref_id}", None, timeout=30)
 
-    def copy_from_share(self, ref_id: str = "", entity_id: str = "") -> Dict[str, Any]:
-        """把好友分享的对象复制进自己的云盘（服务端复制，客户端零流量）。"""
-        payload = {"ref_id": ref_id or "", "entity_id": entity_id or ""}
+    def copy_from_share(
+        self,
+        ref_id: str = "",
+        entity_id: str = "",
+        *,
+        target_entity_id: str = "",
+        display_name: str = "",
+        logical_path: str = "",
+    ) -> Dict[str, Any]:
+        """把好友分享的对象复制进自己的云盘（服务端复制，客户端零流量）。
+
+        ``target_entity_id`` 决定副本挂到自己的哪台设备上；留空即单独文件。
+        """
+        payload = {
+            "ref_id": ref_id or "",
+            "entity_id": entity_id or "",
+            "target_entity_id": target_entity_id or "",
+            "display_name": display_name or "",
+            "logical_path": logical_path or "",
+        }
         return self._call("POST", "/user/cloud/vault/copy-from-share", payload, timeout=120)
 
     def list_trash(self, entity_id: str = "") -> Dict[str, Any]:

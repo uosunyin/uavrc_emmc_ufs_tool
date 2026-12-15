@@ -132,6 +132,7 @@ class FileGraphBridge(QObject):
         reload_ui_fn: Optional[Callable[[], None]] = None,
         cloud_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
         share_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+        open_chat_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
@@ -141,6 +142,7 @@ class FileGraphBridge(QObject):
         self._reload_ui_fn = reload_ui_fn
         self._cloud_ops_fn = cloud_ops_fn
         self._share_ops_fn = share_ops_fn
+        self._open_chat_fn = open_chat_fn
         self._scanner = ScanController(self)
         self._scan_result: Optional[Dict[str, Any]] = None
         self._scan_error: Optional[str] = None
@@ -156,6 +158,23 @@ class FileGraphBridge(QObject):
                 self._on_scan_done()
             except Exception:
                 pass
+
+    @Slot(str, result=str)
+    def openChatWithPeer(self, peer_id: str) -> str:  # noqa: N802
+        """跳转到某位好友的聊天窗口（分享完成后的「查看分享记录」）。
+
+        返回空串表示成功，否则返回一句可读的错误（JS 侧直接显示）。
+        """
+        pid = str(peer_id or "").strip()
+        if not pid:
+            return "missing peer"
+        if not self._open_chat_fn:
+            return "chat unavailable"
+        try:
+            self._open_chat_fn(pid)
+        except Exception as e:  # noqa: BLE001
+            return str(e) or "chat failed"
+        return ""
 
     @Slot(str, result=str)
     def listEntities(self, query: str = "") -> str:  # noqa: N802
@@ -456,6 +475,7 @@ class FileGraphPage(QWidget):
         lang_zh: bool = True,
         cloud_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
         share_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+        open_chat_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
@@ -463,6 +483,7 @@ class FileGraphPage(QWidget):
         self._lang_zh = lang_zh
         self._cloud_ops_fn = cloud_ops_fn
         self._share_ops_fn = share_ops_fn
+        self._open_chat_fn = open_chat_fn
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -501,6 +522,7 @@ class FileGraphPage(QWidget):
             reload_ui_fn=lambda: self._load(force=True),
             cloud_ops_fn=cloud_ops_fn,
             share_ops_fn=share_ops_fn,
+            open_chat_fn=self._open_chat_fn,
         )
         self._channel = QWebChannel(self._view.page())
         self._channel.registerObject("fileGraphHost", self._bridge)
@@ -601,6 +623,7 @@ def build_file_graph_page(
     parent: Optional[QWidget] = None,
     cloud_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
     share_ops_fn: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+    open_chat_fn: Optional[Callable[[str], None]] = None,
 ) -> FileGraphPage:
     return FileGraphPage(
         store,
@@ -609,4 +632,5 @@ def build_file_graph_page(
         lang_zh=lang_zh,
         cloud_ops_fn=cloud_ops_fn,
         share_ops_fn=share_ops_fn,
+        open_chat_fn=open_chat_fn,
     )

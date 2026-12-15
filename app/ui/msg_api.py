@@ -16,6 +16,8 @@ from typing import Any, Callable, Dict, Optional
 
 from PySide6 import QtCore
 
+from chat.local_store import ts_sort_key
+
 
 _ACTIVE_JOBS: list = []
 
@@ -160,3 +162,77 @@ def api_request(
         }
     except Exception as e:  # noqa: BLE001
         return {"error": {"code": "NET", "message": str(e)}}
+
+
+# ---------------------------------------------------------------------------
+# 会话归属 / 历史归一 / 鉴权错误分类
+# ---------------------------------------------------------------------------
+
+# 服务端明确表示「令牌或登录已失效」的错误码。只有这些才允许清登录；
+# 网络失败绝不能清，否则一次断网就弹出「登录已过期」。
+AUTH_FAILED_CODES = frozenset({"AUTH_004", "AUTH_005", "AUTH_008", "AUTH_009", "LIC_003", "LIC_004"})
+
+
+def resolve_peer(data: Dict[str, Any], my_id: str) -> str:
+    """一条消息属于哪个会话（对方 id）。
+
+    SSE 的 ``message`` 事件只有 ``from_user`` / ``to_user``，没有 ``peer_id``；
+    旧代码直接读 ``peer_id`` 于是永远为空、消息全被丢掉。这里统一按方向推导：
+    我发的 → ``to_user``，别人发的 → ``from_user``。
+    """
+    d = data or {}
+    me = str(my_id or "")
+    from_user = str(d.get("from_user") or "")
+    to_user = str(d.get("to_user") or "")
+    explicit = str(d.get("peer_id") or d.get("from_peer") or "")
+    if from_user and to_user:
+        return to_user if (me and from_user == me) else from_user
+    if explicit and explicit != me:
+        return explicit
+    return from_user or to_user or explicit
+
+
+def normalize_messages(rows: Any) -> list:
+    """统一成**时间正序**并按 id 去重（同 id 保留后到的那条，字段更全）。
+
+    后端 ``/messages/peer`` 返回倒序，两处界面以前各自 ``reversed``，其中一处
+    忘了就变成倒着显示。现在只有这一份实现。
+    """
+    by_id: Dict[str, dict] = {}
+    order: list = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        mid = str(r.get("id") or "")
+        if mid and mid in by_id:
+            by_id[mid] = {**by_id[mid], **r}
+            continue
+        if mid:
+            by_id[mid] = r
+        order.append(mid or f"_anon_{len(order)}")
+        if not mid:
+            by_id[order[-1]] = r
+    out = [by_id[k] for k in order if k in by_id]
+    # 按解析后的时间排序：库里混着「裸 UTC」与「带时区」两种写法，
+    # 直接比字符串会把同一时刻排到不同位置。
+    out.sort(key=lambda m: ts_sort_key(m.get("created_at")))
+    return out
+
+
+def classify_api_error(res: Any) -> str:
+    """把一次请求结果归类成 ``ok | auth_failed | network_failed | other``。
+
+    ``res`` 是 ``api_request`` 的返回值（可能带 ``error``），也可能是异常文本。
+    """
+    if isinstance(res, dict) and not res.get("error"):
+        return "ok"
+    err = (res or {}).get("error") if isinstance(res, dict) else None
+    code = str((err or {}).get("code") or "") if isinstance(err, dict) else ""
+    detail = str((err or {}).get("detail") or "") if isinstance(err, dict) else ""
+    text = f"{code} {detail}".upper()
+    if code in AUTH_FAILED_CODES or any(c in text for c in AUTH_FAILED_CODES):
+        return "auth_failed"
+    if code in {"NET", "401"} and not any(c in text for c in AUTH_FAILED_CODES):
+        # 401 但没有明确错误码：可能只是 access 过期，交给调用方先刷新令牌
+        return "network_failed" if code == "NET" else "auth_failed"
+    return "other"

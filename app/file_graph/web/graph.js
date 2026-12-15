@@ -161,11 +161,20 @@
   }
 
   var shareCtx = { kind: "", id: "", title: "" };
+  // 最近一次分享成功的好友：「查看分享记录」要跳到他的会话。
+  var lastSharedPeerId = "";
 
   function openShareFriend(kind, id, title) {
     shareCtx = { kind: kind, id: id, title: title };
+    lastSharedPeerId = "";
     $("shareFriendMsg").value = "";
     $("shareFriendErr").style.display = "none";
+    // 每次打开都回到「可发送」状态，别把上次的完成态带过来。
+    $("shareFriendMsg").closest(".field").style.display = "";
+    $("shareFriendList").style.display = "";
+    $("shareFriendDone").style.display = "none";
+    $("btnShareFriendOk").closest(".actions").style.display = "";
+    $("btnShareFriendOk").disabled = false;
     $("shareFriendSub").textContent = "对象：" + (title || id);
     var list = $("shareFriendList");
     list.innerHTML = '<div class="hint">正在加载好友…</div>';
@@ -181,7 +190,13 @@
       friends.forEach(function (f) {
         var row = document.createElement("label");
         row.className = "share-target";
-        var name = f.remark || f.peer_email || f.peer_id || "?";
+        var name = f.remark || f.display_name || f.peer_email || f.peer_id || "?";
+        // 第二行只在邮箱与主名不同时才画：以前 name 已经取了邮箱，
+        // 又把邮箱渲染一遍，就成了 alliance@uavrc.cnalliance@uavrc.cn。
+        var emailLine =
+          f.peer_email && f.peer_email !== name
+            ? '<span class="em">' + escapeHtml(f.peer_email) + "</span>"
+            : "";
         row.innerHTML =
           '<input type="radio" name="sharePeer" value="' +
           escapeHtml(f.peer_id || "") +
@@ -191,9 +206,9 @@
           "</span>" +
           '<span class="info"><span class="nm">' +
           escapeHtml(name) +
-          '</span><span class="em">' +
-          escapeHtml(f.peer_email || "") +
-          "</span></span>";
+          "</span>" +
+          emailLine +
+          "</span>";
         list.appendChild(row);
       });
     });
@@ -244,6 +259,23 @@
         $("shareFriendModal").classList.remove("show");
       };
     }
+    // 分享成功后：留在弹窗里，给「关闭」与「查看分享记录」两个方向。
+    // 直接关掉的话，用户想回看这次发给谁了还得自己翻会话，很容易找不到。
+    var doneClose = $("btnShareFriendDoneClose");
+    if (doneClose) {
+      doneClose.onclick = function () {
+        $("shareFriendModal").classList.remove("show");
+      };
+    }
+    var doneChat = $("btnShareFriendDoneChat");
+    if (doneChat) {
+      doneChat.onclick = function () {
+        $("shareFriendModal").classList.remove("show");
+        if (lastSharedPeerId) {
+          call("openChatWithPeer", lastSharedPeerId);
+        }
+      };
+    }
     var okF = $("btnShareFriendOk");
     if (okF) {
       okF.onclick = function () {
@@ -269,8 +301,19 @@
             errBox.style.display = "";
             return;
           }
-          $("shareFriendModal").classList.remove("show");
+          lastSharedPeerId = picked.value;
           setStatus("已分享给好友");
+          // 发送区收起，换成「关闭 / 查看分享记录」          var form = $("btnShareFriendOk");
+          if (form) {
+            form.closest(".actions").style.display = "none";
+          }
+          $("shareFriendMsg").closest(".field").style.display = "none";
+          $("shareFriendList").style.display = "none";
+          $("shareFriendSub").textContent = "已分享，可以关闭或查看分享记录";
+          var doneRow = $("shareFriendDone");
+          if (doneRow) {
+            doneRow.style.display = "";
+          }
         });
       };
     }

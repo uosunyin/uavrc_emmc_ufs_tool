@@ -491,8 +491,173 @@ def main() -> int:
         "cloud_copy_from_share",
         "pick_cloud_objects",
         "upload_file",
+        "share_download",
+        "device_archives",
+        "resolve_entity_share",
+        "entity_type_label",
+        "show_my_shares",
     ):
         check(f"host_ctx 提供 {cb}", f'"{cb}"' in _ctx_src)
+
+    # 两个云端按钮必须各司其职：头栏回看分享记录，输入栏选数据发送。
+    from ui.chat_view import ChatView as _ChatView
+    from ui.chat_components import ChatInputBar as _InputBar
+
+    _cv = _ChatView(t_fn=lambda zh, en: zh, host={})
+    _cv.set_peer({"peer_id": "u_b"})
+    _bar = _InputBar(True)
+    check(
+        "头栏云端 = 我的分享记录",
+        "分享记录" in _cv._cloud_btn.toolTip(),
+        _cv._cloud_btn.toolTip(),
+    )
+    check(
+        "输入栏云端 = 选择云端数据",
+        "选择云端数据" in _bar._cloud_btn.toolTip(),
+        _bar._cloud_btn.toolTip(),
+    )
+    check("两个云端按钮提示不同", _cv._cloud_btn.toolTip() != _bar._cloud_btn.toolTip())
+    _hdr_sig: list = []
+    _inp_sig: list = []
+    _cv.shares_requested.connect(lambda: _hdr_sig.append(1))
+    _cv.cloud_requested.connect(lambda: _inp_sig.append(1))
+    _cv._cloud_btn.click()
+    check("头栏点的是 shares_requested", _hdr_sig == [1] and _inp_sig == [], f"{_hdr_sig}/{_inp_sig}")
+
+    print()
+    print("[13] 接收侧分享：后端可授权下载、保存可指定目标设备")
+    _be_src = io.open(
+        os.path.join(ROOT, "backend", "api", "app", "main.py"), encoding="utf-8"
+    ).read()
+    check("后端有 /messages/share/presign-download", '"/messages/share/presign-download"' in _be_src)
+    check(
+        "下载授权复用分享消息校验",
+        "_shared_vault_messages" in _be_src,
+    )
+    _copy_req = _be_src[_be_src.find("class CopyFromShareReq") :][:600]
+    check("CopyFromShareReq 支持 target_entity_id", "target_entity_id" in _copy_req)
+    check("CopyFromShareReq 支持 display_name", "display_name" in _copy_req)
+    _client_src = io.open(
+        os.path.join(ROOT, "app", "cloud_sync", "client.py"), encoding="utf-8"
+    ).read()
+    check("客户端有 download_shared_ref", "def download_shared_ref" in _client_src)
+    check("copy_from_share 传目标设备", '"target_entity_id": target_entity_id' in _client_src)
+
+    # 分享完成后要能「查看分享记录」：桥上有槽，主窗口能跳到好友会话。
+    _page_src = io.open(os.path.join(ROOT, "app", "file_graph", "page.py"), encoding="utf-8").read()
+    _js_src = io.open(os.path.join(ROOT, "app", "file_graph", "web", "graph.js"), encoding="utf-8").read()
+    _html_src = io.open(
+        os.path.join(ROOT, "app", "file_graph", "web", "index.html"), encoding="utf-8"
+    ).read()
+    check("桥上有 openChatWithPeer 槽", "def openChatWithPeer" in _page_src)
+    check("建页时能传入 open_chat_fn", "open_chat_fn" in _page_src)
+    check("主窗口接上跳转回调", "open_chat_fn=self._open_chat_with_peer" in _main_src)
+    check("主窗口有 _open_chat_with_peer", "def _open_chat_with_peer" in _main_src)
+    check("分享完成后有两个动作", 'id="shareFriendDone"' in _html_src)
+    check("动作一：关闭", 'id="btnShareFriendDoneClose"' in _html_src)
+    check("动作二：查看分享记录", 'id="btnShareFriendDoneChat"' in _html_src)
+    check("JS 记住分享给谁", "lastSharedPeerId" in _js_src)
+    check("JS 调用跳转槽", 'call("openChatWithPeer"' in _js_src)
+    # 成功后不能再直接关窗：那就没有「查看分享记录」的机会了。
+    _ok_block = _js_src[_js_src.find("shareAction(\"send\"") :][:2000]
+    check(
+        "成功后不直接关窗（改为显示两个动作）",
+        'shareFriendModal").classList.remove("show")' not in _ok_block,
+        _ok_block[:200],
+    )
+    check("成功后显示完成动作", 'doneRow.style.display = ""' in _ok_block)
+
+    print()
+    print("[14] 「设备」= 文件图谱的设备档案，不是物理磁盘")
+    # 曾经这里取 current_disk()（PhysicalDrive 号 + 总线）：那是本机硬件，
+    # 好友收到既认不出也复现不了；实体名又读 graph["nodes"]（get_graph 从不返回该键），
+    # 于是「按设备筛选」永远是空的。两条都要钉住。
+    import tempfile  # noqa: E402
+
+    import main as app_main  # noqa: E402
+    from file_graph.store import FileGraphStore  # noqa: E402
+
+    _dev_src = _main_src[
+        _main_src.find("def _friends_device_entities") : _main_src.find("def _friends_upload_file")
+    ]
+    check("设备摘要不再读物理磁盘", "self.current_disk(" not in _dev_src)
+    check("设备摘要走 list_entities", "list_entities" in _dev_src)
+    # 分享按钮改成「选一个档案」：旧的「把全部档案拼成文字」的发法必须彻底消失。
+    _chat_share_src = io.open(
+        os.path.join(ROOT, "app", "ui", "chat_share.py"), encoding="utf-8"
+    ).read()
+    check("有单档案选择器", "def pick_device_for_share" in _chat_share_src)
+    check(
+        "内嵌面板按 share_archive 发档案",
+        'kind="share_archive"' in io.open(
+            os.path.join(ROOT, "app", "ui", "friends_page.py"), encoding="utf-8"
+        ).read(),
+    )
+    check(
+        "弹窗按 share_archive 发档案",
+        'kind="share_archive"' in io.open(
+            os.path.join(ROOT, "app", "ui", "messages_page.py"), encoding="utf-8"
+        ).read(),
+    )
+
+    _mw = app_main.MainWindow.__new__(app_main.MainWindow)
+    _mw._lang = app_main.LANG_ZH
+    _mw._file_graph_store = FileGraphStore(
+        os.path.join(tempfile.mkdtemp(), "dev.db"), lambda: tempfile.gettempdir()
+    )
+    check("没有档案时实体名为空表", _mw._friends_entity_names() == {})
+    check("没有档案时档案列表为空", _mw._friends_device_entities() == [])
+    _ent = _mw._file_graph_store.create_entity("Mi11 主板A", entity_type="phone_board")
+    _names = _mw._friends_entity_names()
+    check("设备档案出现在实体名表里", _names.get(_ent["id"]) == "Mi11 主板A", str(_names))
+    _archives = _mw._friends_device_entities()
+    check("档案列表带名称与文件数", _archives and _archives[0]["name"] == "Mi11 主板A", str(_archives))
+    _zh_type = _mw._cloud_entity_type_label(str(_archives[0]["type"]))
+    check("档案类型标签（中文）", _zh_type == "手机主板", _zh_type)
+    _mw._lang = app_main.LANG_EN
+    _en_type = _mw._cloud_entity_type_label(str(_archives[0]["type"]))
+    check("档案类型标签（英文无汉字）", _en_type == "Phone board", _en_type)
+
+    print()
+    print("[15] 云端数据表：所属设备档案列（没有就留空）")
+    from ui.friends_page import _CloudSharePanel as _CSP  # noqa: E402
+    from ui.friends_page import _vault_rows as _vr  # noqa: E402
+
+    _csp = _CSP(t_fn=lambda zh, en: zh, entity_names=lambda: {"e_a": "Mi11 主板A"})
+    _tbl = _csp._table
+    _hdrs = [_tbl.horizontalHeaderItem(i).text() for i in range(_tbl.columnCount())]
+    check("表头含设备档案列", "设备档案" in _hdrs, str(_hdrs))
+    check("设备档案在名称之后", _hdrs.index("设备档案") == _hdrs.index("名称") + 1, str(_hdrs))
+    _csp.set_rows(
+        _vr(
+            {
+                "items": [
+                    {"ref_id": "r1", "entity_id": "e_a", "display_name": "a.bin"},
+                    {"ref_id": "r2", "entity_id": "", "display_name": "orphan.bin"},
+                    {"ref_id": "r3", "entity_id": "e_unknown", "display_name": "c.bin"},
+                ]
+            }
+        ),
+        [],
+    )
+    _dev = [_tbl.item(r, _CSP.COL_DEVICE).text() for r in range(_tbl.rowCount())]
+    check("有关联显示档案名", _dev[0] == "Mi11 主板A", str(_dev))
+    check("没有关联就留空", _dev[1] == "", str(_dev))
+    check("名字未知时退回短 id", _dev[2] == "e_unknown"[:8], str(_dev))
+    check("大小列没被挤错位", _tbl.item(0, _CSP.COL_SIZE) is not None)
+    _csp.retranslate(lambda zh, en: en)
+    _en_hdrs = [_tbl.horizontalHeaderItem(i).text() for i in range(_tbl.columnCount())]
+    check("英文表头", "Device archive" in _en_hdrs, str(_en_hdrs))
+    check(
+        "英文表头无汉字",
+        not any(has_han(h) for h in _en_hdrs),
+        str(_en_hdrs),
+    )
+    check(
+        "行数在重译后不变",
+        _tbl.rowCount() == 3,
+        str(_tbl.rowCount()),
+    )
 
     print()
     print("[12] 默认下载目录：可在路径设置里配置，下载按它起步")

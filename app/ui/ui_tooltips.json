@@ -288,6 +288,10 @@
     "zh": "窗口最小化或不在前台时让任务栏图标闪烁，回到窗口后停止。",
     "en": "Flash the taskbar icon while minimized or in the background; stops when you return to the window."
   },
+  "settings_cb_notify_tray": {
+    "zh": "窗口最小化或不在前台时，通过系统托盘弹出气泡提醒；系统不支持托盘时该项不可用。",
+    "en": "Show a tray bubble while minimized or in the background; unavailable when the system has no tray."
+  },
   "settings_btn_export": {
     "zh": "把当前设置导出为 JSON 文件，便于备份或迁移。",
     "en": "Export current settings to a JSON file for backup/migration."

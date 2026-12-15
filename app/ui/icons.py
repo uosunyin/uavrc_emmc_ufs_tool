@@ -37,7 +37,7 @@ def icon_from_svg(svg: str, pixel_size: int = 22) -> QtGui.QIcon:
 
 
 def nav_icon(key: str, *, selected: bool = False, size: int = 22) -> QtGui.QIcon:
-    """Nav icons: idle dark gray; selected = blue primary + light-gray secondary (no near-black)."""
+    """Nav icons: idle dark gray; selected = blue primary + light-gray secondary (no near-black)."""""
     if selected:
         stroke = "#2563EB"
         fill = "rgba(37,99,235,0.12)"
@@ -571,6 +571,72 @@ def disk_picker_chevron_icon(size: int = 18) -> QtGui.QIcon:
     )
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>'
     return icon_from_svg(svg, size)
+
+
+def nav_icon_with_badge(base: QtGui.QIcon, count: int, *, size: int = 22) -> QtGui.QIcon:
+    """在导航图标右上角叠一个数字红点（count<=0 时原样返回）。
+
+    QListWidgetItem 只能带一个图标，没有独立的角标层；所以红点必须画进
+    同一张 pixmap。数字用白字、最小 7px 直径的圆底，两位数时圆底自动变宽。
+    """
+    n = int(count or 0)
+    if n <= 0:
+        return base
+    text = "99+" if n > 99 else str(n)
+    dpr = _dpr()
+    px = max(1, int(round(size * dpr)))
+    canvas = QtGui.QPixmap(px, px)
+    canvas.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(canvas)
+    try:
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        base.paint(p, QtCore.QRect(0, 0, px, px))
+        # 红点：直径随位数增长，右下角贴齐图标边
+        dot_h = max(9.0, size * 0.42) * dpr
+        dot_w = dot_h if len(text) == 1 else dot_h + (len(text) - 1) * dot_h * 0.5
+        x = px - dot_w
+        y = 0.0
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor("#DC2626"))
+        p.drawRoundedRect(QtCore.QRectF(x, y, dot_w, dot_h), dot_h / 2.0, dot_h / 2.0)
+        font = p.font()
+        font.setPixelSize(max(6, int(dot_h * 0.72)))
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QtGui.QColor("#FFFFFF"))
+        p.drawText(
+            QtCore.QRectF(x, y, dot_w, dot_h),
+            int(QtCore.Qt.AlignmentFlag.AlignCenter),
+            text,
+        )
+    finally:
+        p.end()
+    canvas.setDevicePixelRatio(dpr)
+    return QtGui.QIcon(canvas)
+
+
+def nav_icon_with_dot(base: QtGui.QIcon, *, size: int = 22) -> QtGui.QIcon:
+    """在导航图标右上角叠一个 8px 纯红圆点（不显示数字）。
+
+    全局提示只需要回答「有没有新东西」，具体数量放在抽屉与 tooltip 里。
+    保留 ``nav_icon_with_badge`` 供已有回归脚本与需要数字的场景使用。
+    """
+    dpr = _dpr()
+    px = max(1, int(round(size * dpr)))
+    canvas = QtGui.QPixmap(px, px)
+    canvas.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(canvas)
+    try:
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        base.paint(p, QtCore.QRect(0, 0, px, px))
+        d = max(8.0, size * 0.36) * dpr
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor("#DC2626"))
+        p.drawEllipse(QtCore.QRectF(px - d, 0.0, d, d))
+    finally:
+        p.end()
+    canvas.setDevicePixelRatio(dpr)
+    return QtGui.QIcon(canvas)
 
 
 def nav_toggle_icon(points_left: bool, pixel_size: int = 18, stroke_hex: str = "#1F2937") -> QtGui.QIcon:

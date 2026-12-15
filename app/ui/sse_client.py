@@ -28,6 +28,7 @@ _READ_TIMEOUT_SEC = 45.0
 
 class SSEClient(QtCore.QObject):
     message_received = QtCore.Signal(dict)  # {"event": str, "data": dict}
+    presence_changed = QtCore.Signal(dict)  # {"user_id": str, "presence": str}
     state_changed = QtCore.Signal(str)  # "connected" | "reconnecting" | "stopped" | "auth_expired"
 
     def __init__(self, base_url: str = "", get_token: Optional[Callable[[], str]] = None, parent=None):
@@ -75,6 +76,11 @@ class SSEClient(QtCore.QObject):
 
     def _on_event(self, payload: dict) -> None:
         self.message_received.emit(payload)
+        # presence 单独一条信号：好友页要就地更新状态点，而不是当成聊天消息。
+        if str((payload or {}).get("event") or "") == "presence":
+            data = (payload or {}).get("data") or {}
+            if isinstance(data, dict) and data.get("user_id"):
+                self.presence_changed.emit(data)
 
     def _on_state(self, state: str) -> None:
         if state in {"stopped", "auth_expired"}:

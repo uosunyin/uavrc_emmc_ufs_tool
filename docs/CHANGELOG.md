@@ -12,7 +12,7 @@
 - **分发（Git 产物，ad-hoc 内部测试，未公证）**：
   - `dist/UAVRC_EMMC_UFS_Tool_v1.2.27_macos_x86_64.dmg`（228 MB）SHA-256 `36962573a34c91c842b0d127c7dc5d5d43274146636a5564bcfe790850603c04`
   - `dist/macos11/v1.2.27/UAVRC_EMMC_UFS_Tool_v1.2.27_macos11_x86_64.dmg`（189 MB）SHA-256 `66fc4f7f7a71ae1ef11728726a971037e5653d509b1c6c1c6afd9612a40d45f5`
-  - arm64（GitHub Actions）另行附上。
+  - `dist/UAVRC_EMMC_UFS_Tool_v1.2.27_macos_arm64.dmg`（222 MB，GitHub Actions [run 49341001719](https://github.com/uosunyin/uavrc_emmc_ufs_tool/actions/runs/49341001719)）SHA-256 `288ab8dacdaf4ab7e3f32a391fe545d5b36b0d14ecf8358f56a301c399697d53`
 
 ### 桌面 — macOS 15 分析 GPT 报 Operation not permitted
 - 1.2.26 在 Sequoia 上点「分析」不再闪退，但 helper 已是 root 仍 `PermissionError: [Errno 1] Operation not permitted: '/dev/rdiskN'`。本机读卡器 `disk2s23` 以 **FSKit** 挂在 `/Volumes/Untitled`。
