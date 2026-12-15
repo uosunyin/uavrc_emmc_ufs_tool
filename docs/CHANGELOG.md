@@ -2,6 +2,19 @@
 
 ## 未发布
 
+### 桌面 — 吸收主线 91e779d（聊天 / 分享 UI、好友在线状态）
+- 承接上一轮的逐文件摘补丁流程，**未**整包 `merge origin/main`：主线 `91e779d` 的新增模块 `app/chat/*`（`local_store` / `history_service` / `send_service`）、`app/ui/{chat_view,cloud_picker,peer_status,qt_dispatch,save_target,my_shares,chat_share}.py`，以及大改的好友页、消息页、聊天组件、通知、SSE 客户端、`msg_api`、图标与主题样式进入 `macos`。
+- `app/main.py` 以主线为基底逐 hunk 重放 Mac 独有改动（20 个 hunk，19 个自动应用、1 个手工补回 helper 早退），重放后再跑符号审计确认 `UAVRC_DISK_HELPER` 早退、`ui.busy_cursor` 闸门、`macos_webengine` 环境准备、`_is_gpt_tool_cmd` 内联路由、`stable-legacy` 通道全部在位。
+- 三方合并保持 Mac 侧措辞：`app/file_graph/{page.py,web/graph.js}`、`app/ui/app.qss`、`config/ui_tooltips.json`（吸收主线新增的提示音/闪烁/托盘三条提示）。
+- `packaging/uavrc_desktop_macos.spec` 的 `hiddenimports` 加入 `chat.*` 与 `ui.{chat_share,chat_view,cloud_picker,my_shares,peer_status,qt_dispatch,save_target}`。
+- `assets/sounds/*.wav` 由 `tools/make_notify_sounds.py` 生成后入库（spec 收集仓库根 `assets/`）。
+- 校验：两个解释器的 `compileall`、新模块导入测试（3.12 与 3.11）、`smoke_main_window`、`check_macos_helper_bundle`、`verify_ui_responsiveness`、`verify_task_queue`、`verify_notify_alerts`、`verify_sse_auth` 通过。`verify_chat_realtime`（6 项）、`verify_friends_share`（4 项）与 `verify_friend_notifications` / `check_share_links` 的失败项只读 `backend/` 源码或依赖 fastapi；本分支按策略不移植后台，主线同一提交上这些脚本的通过与否取决于后台代码，不是本轮 Mac 回归。
+- **已知问题（既有，非本轮引入）**：Legacy 包（PySide6 6.5.3）在 macOS 15 上启动即 SIGSEGV，`dist/macos11/v1.2.25` 正常、`v1.2.27` 起崩溃，崩溃栈落在后台 `Worker.run` 线程与 Qt 事件循环交互处（热插拔 GPT 自检、gpt_tool 内联 import 等多处）。已在 `_probe_inserted_disks_gpt` 加 Legacy SKU 跳过，但其余崩溃点仍需后续在 macOS 11/12 真机排查。Legacy 通道按 [`MAC_CLIENT.md`](MAC_CLIENT.md) §6.4 本就只承诺修阻断缺陷、不与主线同频。
+- **分发（Git 产物，ad-hoc 内部测试，未公证）**：
+  - `dist/UAVRC_EMMC_UFS_Tool_v1.2.28_macos_x86_64.dmg`（232 MB）SHA-256 `169c82d399ab0a3c4bc6328e9066652a6221321d5aab7e2721cb175e7ae95a6c`
+  - `dist/macos11/v1.2.28/UAVRC_EMMC_UFS_Tool_v1.2.28_macos11_x86_64.dmg`（192 MB）SHA-256 `2a4d9af808d548f448cfee1f6e7962d11de42af7e03f29301d9c61c32ceaf21a`
+  - `dist/UAVRC_EMMC_UFS_Tool_v1.2.28_macos_arm64.dmg`（221 MB，GitHub Actions [run 49467549230](https://github.com/uosunyin/uavrc_emmc_ufs_tool/actions/runs/49467549230)）SHA-256 `1cc8ed6936a1f871243671c8261ccdb2ad02290c99c807240daaf07433981f61`
+
 ### 桌面 — 吸收主线 v1.2.27 功能（好友 / 消息 / 通知 / SSE / GPT 探测）
 - 按 [`MAC_CLIENT.md`](MAC_CLIENT.md) §10 白名单逐文件摘补丁，**未**整包 `merge origin/main`：主线 `3eb7d2c` 的好友页、消息页、聊天组件、通知、SSE 客户端、`msg_api`、`gpt_probe`、`worker`、文件图谱与主题样式进入 `macos`。
 - 手工三方合并保持 Mac 专属接线：`UAVRC_DISK_HELPER` 早退（在 Qt 初始化前）、`ui.busy_cursor` 闸门、`macos_webengine` 环境准备、`stable-legacy` 通道、DMG 拖拽安装指引、工作区根目录迁移。

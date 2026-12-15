@@ -6,6 +6,23 @@
 
 ---
 
+## 2026-12-15 — 吸收主线 91e779d（聊天 / 分享 UI、好友在线状态）
+
+### 背景 / 目标
+`origin/main` 从 `3eb7d2c` 前进到 `91e779d`（"Add chat/shares UI, friend presence, and related docs"），桌面相关 33 个文件、+6896/−681 行。要求在不破坏 Mac 专属接线的前提下吸收进 `macos`，重打三套包并做好测试。
+
+### 已落地
+- **依赖零变化**：`requirements.txt` 与 `requirements-macos11-legacy.txt` 都没改，两个 venv 不动。
+- 逐文件判定（以 `3eb7d2c..HEAD` 为准，而非 `origin/main...HEAD`，避免把主线新提交误算成本分支独有改动）：无 Mac 独有改动的 25 个文件整取主线版本；`app/main.py`、`file_graph/{page.py,graph.js}`、`app.qss`、`friends_page.py`、`verify_notify_alerts.py`、`config/ui_tooltips.json` 走三方合并。
+- **`app/main.py`**：以主线为基底重放 20 个 Mac hunk，19 个自动落盘、1 个（文件头 helper 早退）手工补回；重放后跑符号审计，`UAVRC_DISK_HELPER`、`install_macos_wait_cursor_guard`、`_is_gpt_tool_cmd`、`macos_webengine`、`attach_bubble_filter`、`stable-legacy`、`is_macos_legacy_build` 全部在位。
+- `landingpage/`、`docs/releases/` 主线未动，保留本地版本；`config/web_*.json` 是运行时状态，不合并。
+- 版本升到 **1.2.28**。
+
+### 回归 / 坑
+- **Legacy 在 macOS 15 上 SIGSEGV（既有，非本轮引入）**：`dist/macos11/v1.2.25` 正常，`v1.2.27` 与 `v1.2.28` 启动即崩。崩溃栈落在后台 `Worker.run` 线程（`_probe_inserted_disks_gpt` 的 `_disk_backend_path`、`_run_gpt_tool_inline` 的 import）与 Qt 事件循环交互处。已给 `_probe_inserted_disks_gpt` 加 Legacy SKU 跳过，其余点仍需在 macOS 11/12 真机排查。Legacy 按 `MAC_CLIENT.md` §6.4 只承诺修阻断缺陷。
+
+---
+
 ## 2026-12-14 — 吸收主线 v1.2.27（好友 / 消息 / 通知 / SSE / GPT 探测）
 
 ### 背景 / 目标
@@ -111,6 +128,7 @@ eMMC 烧录器能枚举，GPT 分析 `PermissionError: /dev/rdiskN`。helper 模
 |------|----------------|------------------------|----------|------|
 | 2026-08-27 | `a42a5fd` | 是（工作区） | 是（手工，未整包 merge） | 未吸收 appsite/U3 免确认 |
 | 2026-12-14 | `3eb7d2c` | 是（好友/消息/通知/SSE、`gpt_probe`、`worker`、文件图谱、主题） | 是（手工，未整包 merge） | 未吸收 appsite/appspa/android；见上条 2026-12-14 记录 |
+| 2026-12-15 | `91e779d` | 是（聊天/分享 UI、好友在线状态、`app/chat/*`） | 是（手工，未整包 merge） | 依赖零变化；`main.py` 20 个 Mac hunk 重放；未移植 backend/appsite/appspa/android；Legacy 在 macOS 15 上的既有 SIGSEGV 已记录 |
 | （下次 fetch） | | | 否 | 按 §10.1 填 |
 
 ---

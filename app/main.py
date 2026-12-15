@@ -20616,6 +20616,12 @@ class MainWindow(QtWidgets.QMainWindow):
         只读 LBA0/LBA1/分区项数组，成本约一次扇区读，所以每次热插拔都能跑；
         已经探测过的磁盘号直接跳过，重插同一设备不会反复读。
         """
+        if platform_paths.is_macos_legacy_build():
+            # Legacy SKU 固定用 PySide6 6.5.3；在 macOS 15 上该版本跨线程搬运 Qt
+            # 对象会直接 SIGSEGV（主线程在事件循环中崩，栈顶落在 Worker.run →
+            # _disk_backend_path）。自动选盘不依赖这次只读探测，Legacy 通道跳过它。
+            self._auto_select_burner_disk(announce=False)
+            return
         pool = list(disks if disks is not None else (self._disks or []))
         # 拔掉的磁盘要丢掉缓存：同一盘号重新插入时必须重新探测，否则会沿用旧结论。
         present = {int(d.number) for d in pool}
