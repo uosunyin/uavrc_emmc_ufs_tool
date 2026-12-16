@@ -6,6 +6,25 @@
 
 ---
 
+## 2026-12-16 — 吸收主线 1d7e29c（聊天 / 好友 / 云同步 UI）
+
+### 背景 / 目标
+`origin/main` 从 `91e779d` 前进到 `1d7e29c`（"Update chat, friends, cloud sync UI and release manifests"），49 个文件、+2939/−360。要求在不破坏 Mac 专属接线的前提下吸收进 `macos`，重打三套包。
+
+### 已落地
+- **依赖零变化**，无新增 app 模块，`packaging/` 未被主线触碰。
+- 逐文件判定（基线 `91e779d..HEAD`）：15 个文件整取主线；`app/main.py`、`file_graph/web/graph.js`、`app.qss`、`friends_page.py` 三方合并；`landingpage/`、`docs/releases/`、`config/web_*.json` 保留本地或不合并。
+- **`app/main.py`**：以主线为基底重放 22 个 Mac hunk（20 个自动）。手工补回 2 处：文件头 `UAVRC_DISK_HELPER` 早退、**`attach_bubble_filter` 导入**。hunk 3 只是版本号 1.2.27→1.2.28，已按主线 1.2.29 对齐，不重放。
+- 重放后符号审计全通过（含 `_probe_inserted_disks_gpt` 内的 Legacy 跳过）。
+- 版本 **1.2.29**（对齐主线）。
+
+### 回归 / 坑
+- **`NameError` 再次出现**：`attach_bubble_filter` 是 Mac 独有实现（主线 `ui/tooltips.py` 根本没有），调用点在 hunk 里、导入行却没跟上。`compileall` 抓不到，只有实际启动才暴露。这是同一种坑的第二次复现，说明**每次合并后都必须实跑 .app**。
+- **测试脚本硬编码 Windows 路径**：`tools/verify_nav_dots.py`、`tools/verify_avatar_persist.py` 里 `ROOT = r"e:\BD课件\EMMC.DESIGN"`，Mac 上需外部注入 `PYTHONPATH`；主线同样如此。
+- **Legacy 在 macOS 15 上的 SIGSEGV（既有）**：已定位到「后台 QThread + Qt 事件循环同时活跃」这一条件。禁用全部后台作业后存活 32 秒以上；保留时崩溃点漂移（`_probe_inserted_disks_gpt` 盘符解析、`_run_gpt_tool_inline` import、`run_gpt_list` makedirs），栈顶恒为 `PySide::GlobalReceiverV2::qt_metacall`。最小复现均不崩 → PySide6 6.5.3 的线程/信号生命周期缺陷，非业务错误。未在本轮重构。
+
+---
+
 ## 2026-12-15 — 吸收主线 91e779d（聊天 / 分享 UI、好友在线状态）
 
 ### 背景 / 目标
@@ -129,6 +148,7 @@ eMMC 烧录器能枚举，GPT 分析 `PermissionError: /dev/rdiskN`。helper 模
 | 2026-08-27 | `a42a5fd` | 是（工作区） | 是（手工，未整包 merge） | 未吸收 appsite/U3 免确认 |
 | 2026-12-14 | `3eb7d2c` | 是（好友/消息/通知/SSE、`gpt_probe`、`worker`、文件图谱、主题） | 是（手工，未整包 merge） | 未吸收 appsite/appspa/android；见上条 2026-12-14 记录 |
 | 2026-12-15 | `91e779d` | 是（聊天/分享 UI、好友在线状态、`app/chat/*`） | 是（手工，未整包 merge） | 依赖零变化；`main.py` 20 个 Mac hunk 重放；未移植 backend/appsite/appspa/android；Legacy 在 macOS 15 上的既有 SIGSEGV 已记录 |
+| 2026-12-16 | `1d7e29c` | 是（聊天/好友/云同步 UI、`GptState`、静默退出） | 是（手工，未整包 merge） | 依赖零变化、无新增模块；`main.py` 22 个 Mac hunk 重放，手工补回 helper 早退与 `attach_bubble_filter` 导入；版本对齐 1.2.29；未移植 backend/appspa/installer.iss |
 | （下次 fetch） | | | 否 | 按 §10.1 填 |
 
 ---

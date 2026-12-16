@@ -260,7 +260,8 @@ python tools/sync_desktop_update_manifest.py --channel stable-legacy --platform 
 | 检查更新打开 DMG 后客户端退出 | 新包应保持窗口打开并提示拖入「应用程序」；请用含 2026-08-27 更新体验的构建 |
 | macOS 11–12 检查更新失败 / 下到 13+ 包 | 确认走 `stable-legacy` 且文件名含 `macos11_x86_64`；用户不能切主线通道 |
 | Legacy 远程应用打不开 | 兼容包用系统浏览器打开 https；确认默认浏览器可用。文件图谱仍在应用内 |
-| Legacy 包在 macOS 13+ 上启动即闪退（SIGSEGV） | **已知问题**：PySide6 6.5.3 在较新 macOS 上与后台线程 + Qt 事件循环交互会崩（`v1.2.27` 起，`v1.2.25` 正常）。Legacy 包请装在 macOS 11.7.11–12.x 上使用；在 13+ 请改用主线包（`stable` 通道） |
+| Legacy 包在 macOS 13+ 上启动即闪退（SIGSEGV） | **已知问题**：PySide6 6.5.3 在较新 macOS 上与后台线程 + Qt 事件循环交互会崩（`v1.2.27` 起，`v1.2.25` 正常）。已定位条件：禁用全部后台作业即稳定，栈顶恒为 `PySide::GlobalReceiverV2::qt_metacall`。Legacy 包请装在 macOS 11.7.11–12.x 上使用；在 13+ 请改用主线包（`stable` 通道） |
+| 应用启动即 `NameError: attach_bubble_filter` | 合并主线时丢了 Mac 独有的导入行（`compileall` 抓不到）。按 §6.0 重装含修复的包 |
 | 打包 .app 启动即闪退 | 气泡 tip 的 event filter 包装了 WebEngine / 状态栏内部 QObject；见 CHANGELOG「修复 macOS 打包闪退」。请用含该修复的包；本机可先 `python app/main.py` 对照 |
 | 点应用商店或文件图谱立刻闪退（SIGABRT） | PyInstaller 打乱了 `QtWebEngineCore.framework` 布局，Chromium 进程/资源不在 Qt 搜索路径。请换 **v1.2.25+**（含 §6.0 WebEngine 修复）。旧 1.2.24 可对 `.app` 跑 `python tools/repair_macos_webengine_bundle.py <app>` 后 `codesign --force --deep --sign -`。源码启动对照：`python app/main.py` |
 | macOS 15 点「分析」等按钮立刻闪退（SIGSEGV） | Qt 自带 `WaitCursor` 位图在 Sequoia 上 `CGImageCreate` 崩溃。请换含 `ui.busy_cursor` 闸门的包（**v1.2.26+**）。源码对照：`python app/main.py` 后再点分区分析 / 镜像分析 / 云上传 |

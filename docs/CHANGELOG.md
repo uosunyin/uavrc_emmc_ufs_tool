@@ -2,6 +2,20 @@
 
 ## 未发布
 
+### 桌面 — 吸收主线 1d7e29c（聊天 / 好友 / 云同步 UI）并发布 1.2.29
+- 继续逐文件摘补丁，**未**整包 `merge origin/main`。整取主线版本：`app/cloud_sync/{client,vault_manager}.py`、`app/disk_backend/windows.py`、`app/ui/{chat_components,chat_share,icons,messages_page,save_target}.py`，以及 `tools/{verify_chat_realtime,verify_friends_share,verify_device_gpt_autoselect}.py` 与新增的 `verify_{avatar_persist,disconnect_best_effort,nav_dots,quiet_shutdown}.py`。
+- `app/main.py` 以主线 `1d7e29c` 为基底重放 22 个 Mac 独有 hunk（20 个自动落盘）。手工补回两处：文件头 `UAVRC_DISK_HELPER` 早退，以及 **`attach_bubble_filter` 的导入**。
+- **启动修复（上次同款坑）**：`attach_bubble_filter` 在 `main()` 里被调用，但 `from ui.tooltips import ...` 那行没带上它。`compileall` 抓不到这种运行时才解析的名字，冻结包启动即 `NameError`。已改为多行导入并补上该符号。
+- 三方合并：`app/file_graph/web/graph.js`（含主线修掉的「注释吞掉 `var form = ...`」bug）、`app/ui/app.qss`、`app/ui/friends_page.py`，均干净应用。
+- 版本对齐主线 **1.2.29**。
+- 校验：两个解释器 `compileall`、全部 `ui.*` 与 `chat.*` 模块导入、`smoke_main_window`、`check_macos_helper_bundle`、`verify_device_gpt_autoselect`（61）、`verify_disconnect_best_effort`（19）、`verify_quiet_shutdown`（10）、`verify_task_queue`、`verify_notify_alerts`（31）、`verify_sse_auth`（9）、`verify_ui_responsiveness`（30）通过；`verify_nav_dots`（16/16）与 `verify_avatar_persist`（6/6）在注入 `PYTHONPATH` 后通过。
+- **脚本自身缺陷（主线同样存在，非本轮回归）**：`tools/verify_nav_dots.py` 与 `tools/verify_avatar_persist.py` 硬编码了 Windows 开发路径 `ROOT = r"e:\BD课件\EMMC.DESIGN"`，在 Mac 上必须外部注入 `PYTHONPATH` 才能跑。`verify_chat_realtime`（6 项）与 `verify_friends_share`（5 项）的失败项全部只读 `backend/api/app/main.py`，本分支按策略不移植后台。
+- **Legacy 崩溃排查结论（既有问题）**：在 macOS 15 上 Legacy 包启动即 SIGSEGV。已定位到根因范围——**只有后台 QThread 与 Qt 事件循环同时活跃时才崩**：把所有后台作业禁用后进程稳定存活 32 秒以上；保留后台线程时，崩溃点在不同轮次分别落在 `_probe_inserted_disks_gpt` 的盘符解析、`_run_gpt_tool_inline` 的 import、`run_gpt_list` 的 `makedirs`，栈顶固定在 `PySide::GlobalReceiverV2::qt_metacall`（主线程投递事件给 Python 对象）。最小复现（单纯 QThread + Worker、单纯 QMessageBox、单纯跨线程信号）均不崩，说明是 PySide6 6.5.3 在 macOS 15 上的线程/信号生命周期缺陷，而非某处业务逻辑错误。真正的修法是把 Legacy 的后台任务整体改成非 QThread 模型，风险高，本轮不做；Legacy 的目标系统是 macOS 11–12，本机是 15，属目标外环境。已保留的缓解：`_probe_inserted_disks_gpt` 在 Legacy SKU 下跳过。见 [`MAC_CLIENT.md`](MAC_CLIENT.md) §8。
+- **分发（Git 产物，ad-hoc 内部测试，未公证）**：
+  - `dist/UAVRC_EMMC_UFS_Tool_v1.2.29_macos_x86_64.dmg`（232 MB）SHA-256 `885f13591ac2a276c8858e68874772da3626b754276d9d1a977993bbf444491e`
+  - `dist/macos11/v1.2.29/UAVRC_EMMC_UFS_Tool_v1.2.29_macos11_x86_64.dmg`（191 MB）SHA-256 `8b7fa45944849c063180ac9c1a861047bc4e608a2f16948bfd72ca6d5eb127ca`
+  - `dist/UAVRC_EMMC_UFS_Tool_v1.2.29_macos_arm64.dmg`（226 MB，GitHub Actions [run 49792311949](https://github.com/uosunyin/uavrc_emmc_ufs_tool/actions/runs/49792311949)）SHA-256 `ac72f3adc9ed66197ce069d25bbfcc1f7403a3b2f2348a2b01a4e6246131c2d7`
+
 ### 桌面 — 吸收主线 91e779d（聊天 / 分享 UI、好友在线状态）
 - 承接上一轮的逐文件摘补丁流程，**未**整包 `merge origin/main`：主线 `91e779d` 的新增模块 `app/chat/*`（`local_store` / `history_service` / `send_service`）、`app/ui/{chat_view,cloud_picker,peer_status,qt_dispatch,save_target,my_shares,chat_share}.py`，以及大改的好友页、消息页、聊天组件、通知、SSE 客户端、`msg_api`、图标与主题样式进入 `macos`。
 - `app/main.py` 以主线为基底逐 hunk 重放 Mac 独有改动（20 个 hunk，19 个自动应用、1 个手工补回 helper 早退），重放后再跑符号审计确认 `UAVRC_DISK_HELPER` 早退、`ui.busy_cursor` 闸门、`macos_webengine` 环境准备、`_is_gpt_tool_cmd` 内联路由、`stable-legacy` 通道全部在位。
