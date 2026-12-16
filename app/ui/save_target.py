@@ -20,7 +20,12 @@ GAP_LG = 16
 
 
 class SaveTargetDialog(QtWidgets.QDialog):
-    """单选「单独文件 / 关联设备档案」+ 设备档案下拉；``target()`` 返回选择结果。"""
+    """单选「单独文件 / 关联设备档案」+ 设备档案下拉；``target()`` 返回选择结果。
+
+    ``archive_mode`` 是给「好友分享了一整个设备档案」用的：对方默认要把整份档案
+    变成自己的一个档案，所以默认项从「单独文件」换成「新建档案」，并多一个可改的
+    档案名输入框（默认填分享来的档案名）。
+    """
 
     def __init__(
         self,
@@ -28,13 +33,20 @@ class SaveTargetDialog(QtWidgets.QDialog):
         entity_names: Optional[Dict[str, str]] = None,
         t_fn: Callable[[str, str], str] = lambda zh, en: zh,
         title: str = "",
+        archive_mode: bool = False,
+        default_name: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._t = t_fn
         self._entity_names = dict(entity_names or {})
+        self._archive_mode = bool(archive_mode)
         self.setModal(True)
-        self.setWindowTitle(self._t("保存到我的云盘", "Save to my cloud"))
+        self.setWindowTitle(
+            self._t("另存设备档案", "Save the device archive")
+            if self._archive_mode
+            else self._t("保存到我的云盘", "Save to my cloud")
+        )
         self.setMinimumWidth(420)
 
         lay = QtWidgets.QVBoxLayout(self)
@@ -47,7 +59,9 @@ class SaveTargetDialog(QtWidgets.QDialog):
         lay.addWidget(head)
 
         self._standalone = QtWidgets.QRadioButton(
-            self._t(
+            self._t("新建设备档案（推荐）", "Create a new device archive (recommended)")
+            if self._archive_mode
+            else self._t(
                 "作为单独文件保存（不关联设备档案）",
                 "Save as a standalone file (no device archive)",
             )
@@ -55,8 +69,28 @@ class SaveTargetDialog(QtWidgets.QDialog):
         self._standalone.setChecked(True)
         lay.addWidget(self._standalone)
 
+        # 档案名：只有「新建」时才用得上，并入已有档案时由那个档案的名字决定。
+        name_row = QtWidgets.QHBoxLayout()
+        name_row.setContentsMargins(0, 0, 0, 0)
+        name_row.setSpacing(GAP_SM)
+        name_lbl = QtWidgets.QLabel(self._t("档案名称", "Archive name"))
+        name_lbl.setObjectName(theme.FORM_LABEL)
+        name_row.addWidget(name_lbl)
+        self._name_edit = QtWidgets.QLineEdit(str(default_name or ""))
+        self._name_edit.setObjectName(theme.FORM_INPUT)
+        self._name_edit.setFixedHeight(32)
+        self._name_edit.setPlaceholderText(
+            self._t("留空则沿用分享来的档案名", "Leave empty to reuse the shared name")
+        )
+        name_row.addWidget(self._name_edit, 1)
+        lay.addLayout(name_row)
+        name_lbl.setVisible(self._archive_mode)
+        self._name_edit.setVisible(self._archive_mode)
+
         self._device = QtWidgets.QRadioButton(
-            self._t("关联到我的设备档案", "Link to one of my device archives")
+            self._t("并入我的已有设备档案", "Merge into one of my device archives")
+            if self._archive_mode
+            else self._t("关联到我的设备档案", "Link to one of my device archives")
         )
         lay.addWidget(self._device)
 
@@ -106,14 +140,22 @@ class SaveTargetDialog(QtWidgets.QDialog):
         lay.addLayout(btns)
 
         self._device.toggled.connect(self._combo.setEnabled)
+        # 档案模式下「新建」与「并入」互斥：只有新建时档案名才生效。
+        self._device.toggled.connect(self._name_edit.setDisabled)
         has_devices = self._combo.count() > 0
         self._device.setEnabled(has_devices)
         self._no_device.setVisible(not has_devices)
 
+    def archive_name(self) -> str:
+        """新建档案时用的名字（并入时返回空串）。"""
+        if self._device.isChecked() and self._combo.count() > 0:
+            return ""
+        return str(self._name_edit.text() or "").strip()
+
     def target(self) -> Dict[str, str]:
         if self._device.isChecked() and self._combo.count() > 0:
-            return {"target_entity_id": str(self._combo.currentData() or "")}
-        return {"target_entity_id": ""}
+            return {"target_entity_id": str(self._combo.currentData() or ""), "name": ""}
+        return {"target_entity_id": "", "name": self.archive_name()}
 
 
 def ask_save_target(
@@ -122,9 +164,18 @@ def ask_save_target(
     entity_names: Optional[Dict[str, str]] = None,
     t_fn: Callable[[str, str], str] = lambda zh, en: zh,
     title: str = "",
+    archive_mode: bool = False,
+    default_name: str = "",
 ) -> Optional[Dict[str, str]]:
-    """弹出保存方式选择；返回 ``{"target_entity_id": ...}``，取消返回 None。"""
-    dlg = SaveTargetDialog(entity_names=entity_names, t_fn=t_fn, title=title, parent=host)
+    """弹出保存方式选择；返回 ``{"target_entity_id", "name"}``，取消返回 None。"""
+    dlg = SaveTargetDialog(
+        entity_names=entity_names,
+        t_fn=t_fn,
+        title=title,
+        archive_mode=archive_mode,
+        default_name=default_name,
+        parent=host,
+    )
     if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
         return None
     return dlg.target()

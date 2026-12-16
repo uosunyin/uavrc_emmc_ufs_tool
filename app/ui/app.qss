@@ -661,6 +661,19 @@ QLabel#taskState[state="stopped"] {
   color: #D97706;
 }
 
+/* 任务结果圆点：完成绿 / 失败红。尺寸由 setFixedSize(8,8) 控制，这里只上色。 */
+QLabel#taskDot {
+  background: #16A34A;
+  border-radius: 4px;
+  min-width: 8px;
+  max-width: 8px;
+  min-height: 8px;
+  max-height: 8px;
+}
+QLabel#taskDot[state="failed"] {
+  background: #DC2626;
+}
+
 /* Icon-only button (log clear, per-row stop): square, no chrome until hover. */
 QToolButton#iconBtn {
   background: transparent;

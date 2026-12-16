@@ -374,8 +374,11 @@ class VaultManagerDialog(QtWidgets.QDialog):
             self,
             self._t("清理完成", "Done"),
             self._t(
-                f"已清理过期引用 {r.get('purged_refs', 0)}，对象 {r.get('purged_objects', 0)}。",
-                f"Purged refs {r.get('purged_refs', 0)}, objects {r.get('purged_objects', 0)}.",
+                f"已清理过期引用 {r.get('purged_refs', 0)}，对象 {r.get('purged_objects', 0)}；"
+                f"另回收无引用对象 {r.get('reclaimed_objects', 0)}（{format_bytes(int(r.get('reclaimed_bytes') or 0))}）。",
+                f"Purged refs {r.get('purged_refs', 0)}, objects {r.get('purged_objects', 0)}; "
+                f"reclaimed {r.get('reclaimed_objects', 0)} orphan object(s) "
+                f"({format_bytes(int(r.get('reclaimed_bytes') or 0))}).",
             ),
         )
         self.refresh_all()

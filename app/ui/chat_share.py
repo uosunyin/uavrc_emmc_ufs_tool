@@ -88,6 +88,81 @@ def resolve_entity_share(
     }
 
 
+def _archive_share_gate(
+    host: QtWidgets.QWidget,
+    host_ctx: Dict[str, Any],
+    eid: str,
+    t_fn: Callable[[str, str], str],
+) -> bool:
+    """分享前的两个前置条件：档案已上云、档案下有云端文件。
+
+    分享的内容只包含云端文件，所以不满足时**拦住**而不是发一张空卡片；同时给出
+    「现在上传」，用户不必先跑去文件图谱操作一遍再回来。
+    没有 ``archive_share_check``（旧宿主）时直接放行，保持向后兼容。
+    """
+    checker = (host_ctx or {}).get("archive_share_check")
+    if not callable(checker):
+        return True
+    try:
+        check = checker(eid) or {}
+    except Exception:  # noqa: BLE001
+        return True
+    if check.get("ok"):
+        return True
+    reason = str(check.get("reason") or "")
+    if reason == "not_logged_in":
+        _notice(host, t_fn("请先登录云账号再分享设备档案", "Sign in to your cloud account before sharing"))
+        return False
+    if reason not in {"not_uploaded", "no_cloud_files"}:
+        return True
+
+    text = (
+        t_fn(
+            "这个设备档案还没有上云，无法分享。请先把档案上传到云端。",
+            "This device archive is not in the cloud yet. Upload it first.",
+        )
+        if reason == "not_uploaded"
+        else t_fn(
+            "这个设备档案下没有云端文件，无法分享。请先把档案里的文件上传到云端。",
+            "This device archive has no cloud files. Upload its files first.",
+        )
+    )
+    box = QtWidgets.QMessageBox(host)
+    box.setWindowTitle(t_fn("无法分享", "Cannot share"))
+    box.setText(text)
+    box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+    upload_btn = box.addButton(t_fn("现在上传", "Upload now"), QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+    box.addButton(t_fn("取消", "Cancel"), QtWidgets.QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    if box.clickedButton() is not upload_btn:
+        return False
+    uploader = (host_ctx or {}).get("archive_upload_now")
+    if not callable(uploader):
+        return False
+    try:
+        ok = bool(uploader(eid))
+    except Exception as e:  # noqa: BLE001
+        _notice(host, t_fn(f"上传失败：{e}", f"Upload failed: {e}"))
+        return False
+    if not ok:
+        return False
+    # 上传完重新校验一次：可能只传了部分文件，或 profile 还没推上去。
+    try:
+        again = checker(eid) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    if not again.get("ok"):
+        _notice(
+            host,
+            t_fn(
+                "上传后仍缺少云端文件，请检查文件图谱里的上传结果",
+                "Still no cloud files after uploading. Check the file graph upload result.",
+            ),
+        )
+        return False
+    return True
+
+
 def pick_device_for_share(
     host: QtWidgets.QWidget,
     host_ctx: Dict[str, Any],
@@ -123,12 +198,15 @@ def pick_device_for_share(
     if not picked:
         return None
     eid = str(picked.get("id") or "")
+    if not _archive_share_gate(host, host_ctx, eid, t_fn):
+        return None
     resolved = resolve_entity_share(host_ctx, eid)
     name = str(picked.get("name") or eid)
     extra = dict(resolved.get("extra") or {})
     extra["title"] = resolved.get("title") or name
     extra["entity_name"] = name
-    extra.setdefault("file_count", int(picked.get("file_count") or 0))
+    # 文件数与大小全部来自解析器（云端清单）：分享只带云端文件，不能拿选择器
+    # 里的本地全量文件数兜底，否则卡片会把没上云的文件也算进去。
     return {
         "entity_id": eid,
         "title": name,

@@ -629,10 +629,34 @@ def nav_icon_with_dot(base: QtGui.QIcon, *, size: int = 22) -> QtGui.QIcon:
     try:
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         base.paint(p, QtCore.QRect(0, 0, px, px))
-        d = max(8.0, size * 0.36) * dpr
+        d = max(8.0, size * 0.34) * dpr
         p.setPen(QtCore.Qt.PenStyle.NoPen)
         p.setBrush(QtGui.QColor("#DC2626"))
-        p.drawEllipse(QtCore.QRectF(px - d, 0.0, d, d))
+        # 内缩 1px：贴边画时圆点的右上四分之一会被画布裁掉，看起来像个小月牙。
+        p.drawEllipse(QtCore.QRectF(px - d - 1, 1.0, d, d))
+    finally:
+        p.end()
+    canvas.setDevicePixelRatio(dpr)
+    return QtGui.QIcon(canvas)
+
+
+def dot_icon(*, size: int = 14, color_hex: str = "#DC2626") -> QtGui.QIcon:
+    """一个纯圆点图标（无底图）。
+
+    用于没有基础字形的位置，例如底部「任务队列」页签：只需要表达「有新结果」，
+    不需要先画一个图标再叠点。
+    """
+    dpr = _dpr()
+    px = max(1, int(round(size * dpr)))
+    canvas = QtGui.QPixmap(px, px)
+    canvas.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(canvas)
+    try:
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        d = max(6.0, size * 0.5) * dpr
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor(color_hex))
+        p.drawEllipse(QtCore.QRectF((px - d) / 2.0, (px - d) / 2.0, d, d))
     finally:
         p.end()
     canvas.setDevicePixelRatio(dpr)

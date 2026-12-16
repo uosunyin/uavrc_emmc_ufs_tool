@@ -798,7 +798,8 @@ class ChatDialog(QtWidgets.QDialog):
     def _on_share_download(self, payload: dict) -> None:
         row = share_row_from_payload(payload)
         handler = (self._host_ctx() or {}).get("share_download")
-        if not row["ref_id"]:
+        # 设备档案分享没有单一 ref_id，靠 entity_id 逐个下载。
+        if not row["ref_id"] and not row.get("entity_id"):
             return
         if callable(handler):
             handler(row)
@@ -806,7 +807,7 @@ class ChatDialog(QtWidgets.QDialog):
     def _on_share_copy(self, payload: dict) -> None:
         row = share_row_from_payload(payload)
         handler = (self._host_ctx() or {}).get("cloud_copy_from_share")
-        if not row["ref_id"]:
+        if not row["ref_id"] and not row.get("entity_id"):
             return
         if callable(handler):
             handler(row)

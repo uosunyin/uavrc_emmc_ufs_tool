@@ -72,6 +72,7 @@ from ui.icons import (
     device_action_icon,
     device_status_icon,
     disk_picker_chevron_icon,
+    dot_icon,
     emmc_isp_plus_icon,
     emmc_u3_channel_icon,
     mipi_status_icon,
@@ -96,7 +97,13 @@ from ui.msg_api import AUTH_FAILED_CODES
 from ui.msg_api import api_request as _msg_api_request
 from ui.save_target import ask_save_target
 from ui.theme import apply_app_theme
-from ui.tooltips import attach_bubble_filter, apply_tip, install_tooltip_style, reapply_bound_tip, tip_text
+from ui.tooltips import (
+    attach_bubble_filter,
+    apply_tip,
+    install_tooltip_style,
+    reapply_bound_tip,
+    tip_text,
+)
 # Deferred import: web_platform / file_graph.page pull QtWebEngine (heavy cold start).
 WEBENGINE_AVAILABLE = False
 from file_graph.store import LINK_BACKUP, LINK_EXTRACTED, FileGraphStore
@@ -148,7 +155,7 @@ APP_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "uavrc_logo.png")
 MIPI_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "mipi_tester.ico")
 EMMC_U3_ICON_PATH = os.path.join(BUNDLE_DIR, "assets", "emmc_u3_plus.png")
 APP_NAME = "UAVRC EMMC UFS Tool"
-APP_VERSION = "1.2.28"
+APP_VERSION = "1.2.29"
 # Must match installer.iss AppMutex (no Global\ prefix). Kept for Setup CloseApplications / AppMutex.
 APP_MUTEX_NAME = "UAVRC_EMMC_UFS_Tool"
 # Windows 单实例的本地套接字名：第二个实例把 uavrc:// 深链转发给常驻实例后退出。
@@ -1108,6 +1115,18 @@ def _unique_path(path: str) -> str:
         i += 1
 
 
+def _safe_folder_name(name: str) -> str:
+    """档案名 → 可用作目录名的一段文字（去掉 Windows 非法字符与尾随点）。
+
+    档案名是用户随手起的，可能带 ``/ : * ?`` 或前后空格；直接拿去 ``makedirs``
+    会抛异常或建到别处。空名退回 ``archive``。
+    """
+    raw = str(name or "").strip()
+    cleaned = "".join("_" if ch in '\\/:*?"<>|' else ch for ch in raw)
+    cleaned = cleaned.strip().strip(".").strip()
+    return cleaned[:80] or "archive"
+
+
 # Partition role colours for the "#" column dot. Roles are matched by name
 # prefix, so system_a / system_ext both read as "system".
 _PARTITION_ROLE_COLORS = {
@@ -1149,6 +1168,29 @@ GPT_PARTITION_ENTRY_ARRAY_CAP_BYTES = 8 * 1024 * 1024
 # pinned to 147px (a 92px log) while QStackedWidget's 477px minimumSizeHint held it
 # hostage; every dense page is scrollable now, so this floor is reachable.
 FOOTER_COMFORT = 240
+
+
+@dataclass(frozen=True)
+class GptState:
+    """一台磁盘的 GPT 结论，供选择条徽标 / 弹窗卡片 / 设备信息区共用。
+
+    同一个磁盘曾经有两个互不相干的结论来源：热插拔时的扇区探测
+    （``gpt_probe``）与分区检测（``gpt_tool list``）。两者时刻、权限、错误处理
+    都不同，于是顶部写着「GPT · 21 分区」、卡片却写「未检测到 GPT 分区表」。
+    这里把它们合并成唯一取值点。
+
+    ``usable`` 是三态：
+    - ``True``：确认有可用 GPT；
+    - ``False``：确认没有（读到了，但确实没分区项）；
+    - ``None``：**未知**（读不到 / 正在检测）——不能当成「没有」。
+    """
+
+    usable: Optional[bool] = None
+    count: int = 0
+    disk_guid: str = ""
+    names: Tuple[str, ...] = ()
+    reason: str = ""
+    source: str = ""  # "detect" | "probe" | "pending" | ""
 
 
 @dataclass(frozen=True)
@@ -4932,6 +4974,8 @@ class TaskItem:
     stage: str = ""
     # Seconds left, filled from the same smoothed speed the meter shows.
     eta_sec: Optional[float] = None
+    # 用户是否已经打开过任务队列看过这个结果：完成后的圆点由它熄灭。
+    seen: bool = False
 
     def status_label(self, t_fn) -> str:
         if self.status == "running":
@@ -5511,6 +5555,11 @@ def partition_type_label(type_guid: str) -> Tuple[str, str]:
     We only know the type GUID (no filesystem probe for every partition), so the
     badge reports the GPT type rather than inventing an fs name. Unknown GUIDs
     fall back to a shortened prefix, which is still enough to tell rows apart.
+
+    Note that a whole disk can legitimately use one type GUID for every
+    partition (eMMC images often mark all 21 partitions as Microsoft basic
+    data), so this column alone cannot identify a row - the unique GUID and
+    the partition name are what actually differ.
     """
     g = str(type_guid or "").strip().lower()
     if g in _PARTITION_TYPE_LABELS:
@@ -5518,6 +5567,22 @@ def partition_type_label(type_guid: str) -> Tuple[str, str]:
     if not g:
         return "—", "#6B7280"
     return g.split("-")[0][:8], "#6B7280"
+
+
+def short_guid(guid: str, *, head: int = 8, tail: int = 4) -> str:
+    """Abbreviate a GUID for a table cell: first block + last block.
+
+    Full GUIDs are ~36 chars and do not fit a column, but they are the only
+    field that differs between partitions sharing a type GUID, so hiding them
+    entirely (the previous behaviour) made rows indistinguishable.
+    """
+    g = str(guid or "").strip()
+    if not g:
+        return "—"
+    parts = g.split("-")
+    if len(parts) >= 5:
+        return f"{parts[0][:head]}…{parts[-1][-tail:]}"
+    return g[: head + tail]
 
 
 class _PartBadgeDelegate(QtWidgets.QStyledItemDelegate):
@@ -5761,6 +5826,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._gpt_detect_req_seq = 0
         self._gpt_detect_disk: Optional[int] = None
         self._gpt_detect_ok: Optional[bool] = None
+        self._gpt_detect_unreadable = False
         self._gpt_detect_count = 0
         self._gpt_detect_error = ""
         self._file_graph_store: Optional[FileGraphStore] = None
@@ -5806,10 +5872,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.COL_OFFSET = 5
         self.COL_SIZE = 6
         self.COL_TYPEGUID = 7
-        self.COL_READ_STATUS = 8
-        self.COL_FILE_PATH = 9
-        self.COL_WRITE_STATUS = 10
-        self.COL_BACKUP = 11
+        self.COL_PART_GUID = 8
+        self.COL_READ_STATUS = 9
+        self.COL_FILE_PATH = 10
+        self.COL_WRITE_STATUS = 11
+        self.COL_BACKUP = 12
 
         # Top bar: brand | device+scan | stretch | centered status | stretch | account
         top = QtWidgets.QWidget()
@@ -6063,9 +6130,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         # Partition table
-        self.table = QtWidgets.QTableWidget(0, 12)
+        self.table = QtWidgets.QTableWidget(0, 13)
         self.table.setHorizontalHeaderLabels(
-            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "读出状态", "文件路径", "写入状态", "备份"]
+            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "分区GUID", "读出状态", "文件路径", "写入状态", "备份"]
         )
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -6487,9 +6554,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         img_card_lay.addWidget(image_action_bar)
 
-        self.image_table = QtWidgets.QTableWidget(0, 11)
+        self.image_table = QtWidgets.QTableWidget(0, 12)
         self.image_table.setHorizontalHeaderLabels(
-            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "读出状态", "文件路径", "写入状态"]
+            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "分区GUID", "读出状态", "文件路径", "写入状态"]
         )
         self.image_table.horizontalHeader().setStretchLastSection(True)
         self.image_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -6585,6 +6652,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._friends_page: "FriendsPage | None" = None
         self._msg_unread = {"system": 0, "peer": 0, "friend": 0}
+        # SSE 刚到的消息（peer_id -> 时间戳）。`_msg_unread` 会被 /messages/unread 对账覆盖，
+        # 而服务端在会话被打开后立刻就把 read_at 置位了：只靠对账，圆点会在同一轮里
+        # 出现又被抹掉。这一份只在用户真正打开该会话后才移除。
+        self._msg_fresh: Dict[str, float] = {}
         # 消息抽屉（铃铛点出）
         from ui.messages_page import MessagesDrawer
         self._msg_drawer = MessagesDrawer(
@@ -6947,6 +7018,7 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             page.chat_requested.connect(self._open_chat_dialog)
             page.detail_requested.connect(self._open_friend_detail)
+            page.conversation_opened.connect(self._on_conversation_opened)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self.append_log(self._t(f"[好友] 加载失败：{e}", f"[Friends] page load failed: {e}"))
@@ -7032,7 +7104,10 @@ class MainWindow(QtWidgets.QMainWindow):
             "cloud_entity_names": self._friends_entity_names,
             # 「设备档案」按钮：选一个档案，按分享卡片发给好友（不再拼全部档案的文字）。
             "device_archives": self._friends_device_entities,
-            "resolve_entity_share": self._graph_resolve_vault_ref,
+            # 档案分享只发云端文件：先校验「档案已上云 + 档案下有云端文件」。
+            "archive_share_check": self._friends_archive_share_check,
+            "archive_upload_now": self._friends_archive_upload_now,
+            "resolve_entity_share": self._friends_resolve_archive_share,
             "entity_type_label": self._cloud_entity_type_label,
             "upload_file": self._friends_upload_file,
         }
@@ -7171,12 +7246,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
         与 ``_friends_cloud_download`` 的区别：那个只能下自己的引用，好友的 ref
         走 ``download_shared_ref``（按分享消息授权），不占自己配额。
+
+        分享的是整个设备档案时（只有 ``entity_id``、没有单一 ``ref_id``），逐个
+        下载档案下的云端文件，统一放进「下载/<档案名>/」并按文件名平铺。
         """
         row = row or {}
         ref_id = str(row.get("ref_id") or "")
-        if not ref_id:
+        raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+        entity_id = str(row.get("entity_id") or raw.get("entity_id") or "")
+        if not ref_id and not entity_id:
             return
         if not self._cloud_require_login():
+            return
+        if not ref_id and entity_id:
+            self._friends_share_download_archive(row, entity_id)
             return
         title = str(row.get("title") or ref_id)
         base = self._download_dir()
@@ -7212,6 +7295,87 @@ class MainWindow(QtWidgets.QMainWindow):
         self.append_log(self._t(f"已下载到：{dest}", f"Downloaded to: {dest}"))
         self._record_share_receipt(row, "download")
         self._ask_open_folder(dest)
+
+    def _friends_share_download_archive(self, row: dict, entity_id: str) -> None:
+        """整份档案下载：一个文件夹装全部云端文件（平铺，重名加后缀）。"""
+        client = self._cloud_client()
+        try:
+            listing = client.list_shared_archive_files(entity_id)
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), str(e)
+            )
+            return
+        items = [it for it in (listing.get("items") or []) if isinstance(it, dict) and it.get("ref_id")]
+        if not items:
+            QtWidgets.QMessageBox.information(
+                self,
+                self._t("没有可下载的文件", "Nothing to download"),
+                self._t("这个档案里没有云端文件。", "This archive has no cloud files."),
+            )
+            return
+        raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+        name = str(
+            listing.get("entity_name")
+            or raw.get("entity_name")
+            or row.get("title")
+            or entity_id
+        )
+        base = self._download_dir()
+        folder = os.path.join(base, _safe_folder_name(name))
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception:
+            folder = os.path.join(WORKSPACE_DIR, _safe_folder_name(name))
+            os.makedirs(folder, exist_ok=True)
+
+        def _work(progress_cb=None):
+            saved: List[str] = []
+            total_n = len(items)
+            for idx, it in enumerate(items, start=1):
+                ref = str(it.get("ref_id") or "")
+                fname = os.path.basename(str(it.get("display_name") or "")) or ref
+                dest = _unique_path(os.path.join(folder, fname))
+
+                def _pc(done: int, total: int, _i=idx, _n=total_n, _d=dest) -> None:
+                    if progress_cb is not None:
+                        progress_cb(
+                            done,
+                            total,
+                            f"[{_i}/{_n}] {os.path.basename(_d)}",
+                            done,
+                            total,
+                        )
+
+                client.download_shared_ref(ref, dest, progress_cb=_pc)
+                saved.append(dest)
+            return saved
+
+        try:
+            saved = self._cloud_run_with_progress(
+                self._t("下载设备档案", "Download device archive"), _work, mode="download"
+            )
+        except CloudSyncError as e:
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), f"{e.code}: {e.message}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("下载失败", "Download failed"), str(e)
+            )
+            return
+        n = len(saved or [])
+        self.append_log(
+            self._t(f"已下载 {n} 个文件到：{folder}", f"Downloaded {n} file(s) to: {folder}")
+        )
+        self._record_share_receipt(row, "download")
+        self._ask_open_folder(folder)
 
     def _record_share_receipt(self, row: dict, action: str) -> None:
         """记下「我已下载 / 已保存」，并告诉服务端（发送方才能看到回执）。
@@ -7372,6 +7536,110 @@ class MainWindow(QtWidgets.QMainWindow):
                 names[eid] = str(ent.get("name") or eid[:8])
         return names
 
+    def _friends_archive_share_check(self, eid: str) -> Dict[str, Any]:
+        """档案能不能分享：必须「已上云」且「档案下有云端文件」。
+
+        分享的内容只包含云端文件，所以这两个条件缺一不可：档案没进云端
+        profile 时对方那边建不出档案，档案下没有云端引用时发过去是空卡片。
+
+        返回 ``{ok, reason, name, entity_type, cloud_files, total_bytes}``；
+        ``reason`` 为 ``""`` / ``not_logged_in`` / ``not_uploaded`` / ``no_cloud_files``。
+        """
+        entity_id = str(eid or "")
+        out: Dict[str, Any] = {
+            "ok": False,
+            "reason": "",
+            "name": "",
+            "entity_type": "other",
+            "cloud_files": 0,
+            "total_bytes": 0,
+        }
+        if not entity_id:
+            out["reason"] = "not_uploaded"
+            return out
+        ent = None
+        store = getattr(self, "_file_graph_store", None)
+        if store is not None:
+            try:
+                ent = store.get_entity(entity_id)
+            except Exception:  # noqa: BLE001
+                ent = None
+        out["name"] = str((ent or {}).get("name") or entity_id)
+        out["entity_type"] = str((ent or {}).get("type") or "other")
+        if not getattr(self, "_auth_access_token", ""):
+            out["reason"] = "not_logged_in"
+            return out
+
+        # 条件一：档案已进云端 profile（_cloud_push_profile 整份推上去）。
+        uploaded = False
+        try:
+            remote = self._cloud_client().get_profile()
+            payload = remote.get("payload") if isinstance(remote, dict) else None
+            for e in (payload or {}).get("entities") or []:
+                if isinstance(e, dict) and str(e.get("id") or "") == entity_id:
+                    uploaded = True
+                    break
+        except Exception:  # noqa: BLE001
+            uploaded = False
+        if not uploaded:
+            out["reason"] = "not_uploaded"
+            return out
+
+        # 条件二：档案下有云端引用（分享只带这些）。
+        items = list((self._cloud_vault_status(entity_id) or {}).get("items") or [])
+        total = 0
+        for it in items:
+            obj = (it or {}).get("object") if isinstance((it or {}).get("object"), dict) else {}
+            total += int(obj.get("size_bytes") or (it or {}).get("size_bytes") or 0)
+        out["cloud_files"] = len(items)
+        out["total_bytes"] = total
+        if not items:
+            out["reason"] = "no_cloud_files"
+            return out
+        out["ok"] = True
+        return out
+
+    def _friends_resolve_archive_share(self, kind: str, node_id: str) -> tuple:
+        """档案分享的字段：``(ref_id, title, extra)``，只统计**云端**文件。
+
+        ``ref_id`` 恒为空：一个档案下有多个引用，没有单一 ref 可用；后端按
+        ``extra.entity_id`` 授权，接收侧据此把整份档案复制到自己名下。
+        """
+        eid = str(node_id or "")
+        check = self._friends_archive_share_check(eid)
+        extra = {
+            "entity_id": eid,
+            "entity_name": str(check.get("name") or eid),
+            "entity_type": str(check.get("entity_type") or "other"),
+            "file_count": int(check.get("cloud_files") or 0),
+            "total_bytes": int(check.get("total_bytes") or 0),
+        }
+        return "", str(check.get("name") or eid), extra
+
+    def _friends_archive_upload_now(self, eid: str) -> bool:
+        """「现在上传」：把档案下的文件传上云，再把 profile 推上去。"""
+        entity_id = str(eid or "")
+        if not entity_id or not self._cloud_require_login():
+            return False
+        try:
+            res = self._cloud_upload_files_flow(entity_id=entity_id)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("上传失败", "Upload failed"), str(e)
+            )
+            return False
+        if isinstance(res, dict) and res.get("cancelled"):
+            return False
+        try:
+            self._cloud_push_profile()
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("同步设备档案失败", "Syncing the archive failed"), str(e)
+            )
+            return False
+        self._refresh_friends_page()
+        return True
+
     def _friends_upload_file(self, path: str) -> str:
         """好友页发本地文件前先传云端，返回 ref_id（失败返回空串）。"""
         try:
@@ -7385,6 +7653,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         配额仍按接收方记账（副本会在你的云空间里占一份），但字节从不经过本机，
         OSS 也不产生公网流量费。
+
+        分享的是**整个设备档案**时（``entity_id`` 有值），默认在本地新建一个同名
+        档案（名字可改）再让服务端把文件复制进去，也允许并入已有档案：对方发来的
+        是一台设备，接收方要的是自己名下的一台设备，而不是一堆散文件。
         """
         row = row or {}
         ref_id = str(row.get("ref_id") or "")
@@ -7402,19 +7674,35 @@ class MainWindow(QtWidgets.QMainWindow):
             entity_names = self._friends_entity_names()
         except Exception:
             entity_names = {}
-        target = ask_save_target(self, entity_names=entity_names, t_fn=self._t, title=detail)
+        is_archive = bool(entity_id)
+        target = ask_save_target(
+            self,
+            entity_names=entity_names,
+            t_fn=self._t,
+            title=detail,
+            archive_mode=is_archive,
+            default_name=str(raw.get("entity_name") or raw.get("title") or title) if is_archive else "",
+        )
         if target is None:
             return
         if not target:
             return
         target_entity_id = str(target.get("target_entity_id") or "")
+        new_entity_name = str(target.get("name") or "").strip() if is_archive else ""
         where = (
             self._t(
                 f"关联到设备档案「{entity_names.get(target_entity_id, target_entity_id)}」",
                 f'linked to device archive "{entity_names.get(target_entity_id, target_entity_id)}"',
             )
             if target_entity_id
-            else self._t("作为单独文件保存", "saved as a standalone file")
+            else (
+                self._t(
+                    f"新建为设备档案「{new_entity_name or title}」",
+                    f'created as device archive "{new_entity_name or title}"',
+                )
+                if is_archive
+                else self._t("作为单独文件保存", "saved as a standalone file")
+            )
         )
         ans = QtWidgets.QMessageBox.question(
             self,
@@ -7431,6 +7719,13 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         if ans != QtWidgets.QMessageBox.Yes:
             return
+        if is_archive and not target_entity_id:
+            # 新建档案：先在本地建档并推 profile，服务端的副本才有地方挂。
+            target_entity_id = self._friends_create_archive_for_share(
+                new_entity_name or title, str(raw.get("entity_type") or "other")
+            )
+            if not target_entity_id:
+                return
         client = self._cloud_client()
         try:
             res = client.copy_from_share(
@@ -7459,6 +7754,44 @@ class MainWindow(QtWidgets.QMainWindow):
         self._record_share_receipt(row, "save")
         self._refresh_friends_page()
 
+    def _friends_create_archive_for_share(self, name: str, entity_type: str = "other") -> str:
+        """接收分享时在本地新建一个设备档案并推到云端，返回新的 entity_id。
+
+        先建本地档案再推 profile：``copy-from-share`` 只认已经存在于云端 profile
+        里的目标档案，顺序反了服务端会挂到一个不存在的档案上。
+        """
+        store = getattr(self, "_file_graph_store", None)
+        if store is None:
+            return ""
+        try:
+            ent = store.create_entity(name, entity_type=entity_type or "other")
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("创建档案失败", "Could not create the archive"), str(e)
+            )
+            return ""
+        new_id = str((ent or {}).get("id") or "")
+        if not new_id:
+            return ""
+        try:
+            self._cloud_push_profile()
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(
+                self, self._t("同步设备档案失败", "Syncing the archive failed"), str(e)
+            )
+            return ""
+        return new_id
+
+    def _on_conversation_opened(self, peer_key: str) -> None:
+        """用户打开了某个会话：去掉它的「新消息」标记并重画导航圆点。"""
+        key = str(peer_key or "")
+        if not key:
+            return
+        if (getattr(self, "_msg_fresh", {}) or {}).pop(key, None) is None:
+            # 没有新消息标记：只需与对账值对齐，不必重画。
+            return
+        self._refresh_messages_badge()
+
     def _refresh_friends_page(self) -> None:
         fp = getattr(self, "_friends_page", None)
         if fp is not None:
@@ -7468,6 +7801,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
 
     def _on_drawer_open_chat(self, payload: dict) -> None:
+        peer = str((payload or {}).get("peer_id") or (payload or {}).get("peer_email") or "")
+        if peer:
+            self._on_conversation_opened(peer)
         self._open_chat_dialog(payload)
 
     def _open_chat_dialog(self, payload: dict) -> None:
@@ -10731,6 +11067,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._t("起始偏移(hex)", "Start Offset (hex)"),
                 self._t("大小", "Size"),
                 self._t("TypeGUID", "TypeGUID"),
+                self._t("分区GUID", "Partition GUID"),
                 self._t("读出状态", "Read Status"),
                 self._t("文件路径", "File Path"),
                 self._t("写入状态", "Write Status"),
@@ -10769,6 +11106,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self._t("起始偏移(hex)", "Start Offset (hex)"),
                     self._t("大小", "Size"),
                     self._t("TypeGUID", "TypeGUID"),
+                    self._t("分区GUID", "Partition GUID"),
                     self._t("读出状态", "Read Status"),
                     self._t("文件路径", "File Path"),
                     self._t("写入状态", "Write Status"),
@@ -12781,8 +13119,34 @@ class MainWindow(QtWidgets.QMainWindow):
             message = str(payload.get("message") or "")
             if not node_id or not peer_id:
                 return {"error": self._t("缺少节点或好友", "Missing node or friend")}
+            # 设备档案与聊天窗用同一套限制：必须已上云、且档案下有云端文件，
+            # 分享的内容也只包含云端文件。图谱这边没有「现在上传」的位置，
+            # 所以只给出可读的原因，让用户回图谱上传后再试。
+            if kind == "entity":
+                check = self._friends_archive_share_check(node_id)
+                reason = str(check.get("reason") or "")
+                if reason == "not_logged_in":
+                    return {"error": self._t("请先登录云账号", "Sign in to your cloud account first")}
+                if reason == "not_uploaded":
+                    return {
+                        "error": self._t(
+                            "这个设备档案还没有上云，请先在图谱里上传后再分享",
+                            "This device archive is not in the cloud yet. Upload it in the graph first",
+                        )
+                    }
+                if reason == "no_cloud_files":
+                    return {
+                        "error": self._t(
+                            "这个设备档案下没有云端文件，请先上传文件后再分享",
+                            "This device archive has no cloud files. Upload its files first",
+                        )
+                    }
             try:
-                ref_id, title, extra = self._graph_resolve_vault_ref(kind, node_id)
+                if kind == "entity":
+                    # 档案的文件数与大小按云端清单算，与聊天窗保持一致。
+                    ref_id, title, extra = self._friends_resolve_archive_share(kind, node_id)
+                else:
+                    ref_id, title, extra = self._graph_resolve_vault_ref(kind, node_id)
             except Exception as e:
                 return {"error": str(e)}
             body = f"{message}\n{title}".strip() if message else title
@@ -12836,7 +13200,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if not node_id:
                 return {"error": self._t("缺少节点", "Missing node")}
             try:
-                ref_id, title, extra = self._graph_resolve_vault_ref(kind, node_id)
+                if kind == "entity":
+                    # 与好友分享同一口径：档案的文件数与大小按云端清单统计。
+                    ref_id, title, extra = self._friends_resolve_archive_share(kind, node_id)
+                else:
+                    ref_id, title, extra = self._graph_resolve_vault_ref(kind, node_id)
             except Exception as e:
                 return {"error": str(e)}
             req = {
@@ -14255,6 +14623,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # 只累加不对账会漂移：重复事件、别处已读、断线重连都会让数字只增不减。
         if evt == "message":
             self._msg_unread["peer"] = self._msg_unread.get("peer", 0) + 1
+            peer_id = str(data.get("from_user") or "")
+            if peer_id and peer_id != str(self._auth_user_id or ""):
+                self._msg_fresh[peer_id] = time.time()
         elif evt == "system":
             self._msg_unread["system"] = self._msg_unread.get("system", 0) + 1
         elif evt == "friend_request":
@@ -14422,7 +14793,11 @@ class MainWindow(QtWidgets.QMainWindow):
         user = data.get("user") or {}
         self._auth_user_id = str(user.get("id") or "")
         self._auth_user_name = str(user.get("display_name") or "")
-        self._auth_avatar_url = str(user.get("avatar_url") or "")
+        # 只在后端真的给了 avatar_url 时才覆盖：/auth/refresh 与 /auth/web/exchange
+        # 的 user 里没有这个字段，无条件赋值会把已保存的头像 URL 写成空串并落盘，
+        # 表现就是「改了头像，重启 / 续期后又变回首字母」。
+        if "avatar_url" in user:
+            self._auth_avatar_url = str(user.get("avatar_url") or "")
         if email:
             self._auth_login_email = email
         self._record_online_session_ok()
@@ -14431,6 +14806,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_auth_account_button()
         self._refresh_action_buttons_by_state()
         self._refresh_local_avatars()
+        # 本次登录响应可能没带 avatar_url（续期 / 网页登录）：异步回填一次。
+        self._heal_avatar_url()
         self._register_gift_granted = bool(data.get("register_gift_granted"))
         # 启动 / 重启 SSE 客户端
         try:
@@ -15072,31 +15449,14 @@ class MainWindow(QtWidgets.QMainWindow):
         return steps
 
     def _run_shutdown_async(self, event) -> None:
-        """后台收尾 + 前台关闭窗：用户立刻看到进度，而不是一个不动的窗口。
+        """静默后台收尾：主窗口立刻让位，收尾在后台线程跑完直接退出。
 
-        收尾里有阻塞调用（等待线程、还原盘符），放在 GUI 线程会让关闭窗无法重绘；
-        这里用 QThread 跑步骤，主线程保持事件循环以绘制转圈与文案，完成后才真正关闭。
+        收尾里有阻塞调用（等待线程、还原盘符），放在 GUI 线程会让窗口卡住；
+        这里用 QThread 跑步骤，主线程保持事件循环直到完成。**不再显示关闭窗**：
+        关闭是用户的明确意图，再弹一个「正在关闭」的窗口只会挡路，也没有可取消的操作。
+        进度只写日志，便于事后排查卡在哪一步。
         """
-        # 关闭窗：复用启动 splash 的观感（品牌 + 转圈 + 状态行）
-        closer: Optional[QtWidgets.QWidget] = None
-        rows: List[Tuple[str, Any]] = []
-        try:
-            from ui.splash import SplashWindow
-
-            closer = SplashWindow(
-                app_name=self._t(APP_NAME, f"{APP_NAME} (English)"),
-                app_version=APP_VERSION,
-                icon_path=APP_ICON_PATH,
-            )
-            closer.setWindowTitle(self._t("正在关闭", "Closing"))
-            closer.set_busy()
-            closer.set_status(self._t("正在关闭…", "Closing…"))
-            closer.show()
-            closer.raise_()
-            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        except Exception:
-            closer = None
-        self._closing_window = closer
+        self._closing_window = None
         self._closing_done = False
 
         steps = self._shutdown_steps()
@@ -15115,7 +15475,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         pass
                 self.finished.emit()
 
-        # 有事件循环才做「后台收尾 + 关闭窗」；没有（冒烟脚本、单元测试里直接 close()）
+        # 有事件循环才做「后台收尾」；没有（冒烟脚本、单元测试里直接 close()）
         # 就同步跑完并放行，否则线程收不到 queued 信号，close() 会永远等不到 quit()。
         app = QtWidgets.QApplication.instance()
         if app is None or not getattr(app, "_uavrc_exec_running", False):
@@ -15125,11 +15485,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 except Exception:
                     pass
             self._closing_done = True
-            if closer is not None:
-                try:
-                    closer.finish()
-                except Exception:
-                    pass
             event.accept()
             return
 
@@ -15138,21 +15493,21 @@ class MainWindow(QtWidgets.QMainWindow):
         worker = _Closer()
         worker.moveToThread(th)
         # PySide 对绑定的 Python 方法只持弱引用：worker 若是局部变量，函数一返回就被 GC，
-        # 线程起来了也什么都不执行（表现为关闭窗一直转圈）。挂到 self 上保活。
+        # 线程起来了也什么都不执行。挂到 self 上保活。
         self._closing_worker = worker
-        closer_ref = {"w": closer}
 
         # 接收者必须是**活在 GUI 线程里的 QObject**：普通函数/闭包作接收者时，
-        # PySide 以发送者线程为上下文，槽会在收尾线程里执行，跨线程操作关闭窗直接死锁。
+        # PySide 以发送者线程为上下文，槽会在收尾线程里执行，跨线程操作 UI 直接死锁。
+        self_host = self
+
         class _CloserUi(QtCore.QObject):
             @QtCore.Slot(int, str)
             def on_progress(self, _pct: int, text: str) -> None:
-                w = closer_ref["w"]
-                if w is not None:
-                    try:
-                        w.set_status(text)
-                    except Exception:
-                        pass
+                # 静默关闭：不弹窗，只把进度写进日志，便于事后排查卡在哪一步。
+                try:
+                    self_host.append_log(text)
+                except Exception:
+                    pass
 
             @QtCore.Slot()
             def on_finished(self) -> None:
@@ -15162,19 +15517,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     th.quit()
                 except Exception:
                     pass
-                w = closer_ref["w"]
-                closer_ref["w"] = None
-                if w is not None:
-                    try:
-                        w.finish()
-                    except Exception:
-                        pass
                 try:
-                    self.hide()
+                    self_host.hide()
                 except Exception:
                     pass
                 # 标记放在真正收尾之后：看门狗据此判断是否真的完成了。
-                self._closing_done = True
+                self_host._closing_done = True
                 app.quit()
                 # quit() 只结束最外层事件循环；若此刻正处在嵌套循环里（模态框、
                 # 等待对话框等），进程并不会退出。窗口已经 hide 且 _closing_done 已真，
@@ -15199,8 +15547,8 @@ class MainWindow(QtWidgets.QMainWindow):
         th.started.connect(worker.run)
         th.finished.connect(lambda: release_bg_thread(th))
         th.start()
-        # 看门狗：任何一步意外阻塞（例如又出现自等待）都不能让关闭窗停住不动。
-        # 到点仍没完成就直接结束进程，用户看到的是「关闭完成」，而不是卡死的窗口。
+        # 看门狗：任何一步意外阻塞（例如又出现自等待）都不能让退出流程停住。
+        # 到点仍没完成就直接结束进程，用户看到的是「关闭完成」，而不是卡死的界面。
         def _watchdog() -> None:
             if getattr(self, "_closing_done", False):
                 return
@@ -15213,7 +15561,7 @@ class MainWindow(QtWidgets.QMainWindow):
             os._exit(0)
 
         QtCore.QTimer.singleShot(4000, _watchdog)
-        # 主窗口立刻让位，只留关闭窗：用户看到的是「正在关闭」，而不是一个不动的界面。
+        # 主窗口立刻让位：关闭意图已明确，收尾在后台完成，不再显示任何窗口。
         try:
             self.hide()
         except Exception:
@@ -15423,6 +15771,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._save_auth_state()
                 self._refresh_auth_account_button()
                 self._refresh_action_buttons_by_state()
+                # 启动时也补一次头像地址：上次若被空值覆盖过，这里能自愈。
+                self._heal_avatar_url()
             except Exception:
                 pass
 
@@ -15550,6 +15900,25 @@ class MainWindow(QtWidgets.QMainWindow):
         folder = os.path.join(CACHE_DIR, "avatars")
         return os.path.join(folder, f"{digest}.png")
 
+    def _seed_avatar_cache(self, url: str, image: QtGui.QImage) -> None:
+        """把刚上传的本地图片先写进头像缓存，避免新 URL 立刻命中不到而回退。
+
+        服务端在 URL 上带内容摘要（``?v=<digest>``），换头像就换 URL，
+        缓存里当然没有这一条；不等下一次网络拉取，先用用户自己选的图填上。
+        """
+        u = str(url or "").strip()
+        if not u or image is None or image.isNull():
+            return
+        try:
+            path = self._avatar_cache_path(u)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".partial"
+            if not image.save(tmp, "PNG"):
+                return
+            os.replace(tmp, path)
+        except Exception:
+            return
+
     def _avatar_image_for_url(self, url: str) -> Optional[QtGui.QImage]:
         """从本地缓存读头像；没有就返回 None（调用方可回退到首字母）。"""
         u = str(url or "").strip()
@@ -15606,6 +15975,39 @@ class MainWindow(QtWidgets.QMainWindow):
                     pass  # 控件已销毁
 
         self._run_in_thread(work, done)
+
+    def _heal_avatar_url(self) -> None:
+        """从 ``GET /me/profile`` 补回本人头像地址（本地为空或已过期时）。
+
+        只在成功且后端确实有值时写入：失败（断网 / 未登录）保持原值，
+        绝不用空串覆盖，否则又变成「头像莫名消失」。
+        """
+        token = str(getattr(self, "_auth_access_token", "") or "")
+        if not token or getattr(self, "_avatar_heal_busy", False):
+            return
+        self._avatar_heal_busy = True
+
+        def _work():
+            return self._api_request("GET", "/me/profile", None, token, timeout=12)
+
+        def _done(res, err, _th):
+            self._avatar_heal_busy = False
+            if err is not None or not isinstance(res, dict) or res.get("error"):
+                return
+            prof = (res.get("data") or {}).get("profile") or {}
+            if "avatar_url" not in prof:
+                return
+            url = str(prof.get("avatar_url") or "")
+            if prof.get("display_name"):
+                self._auth_user_name = str(prof.get("display_name") or "")
+            if url == str(getattr(self, "_auth_avatar_url", "") or ""):
+                return
+            self._auth_avatar_url = url
+            self._save_auth_state()
+            self._refresh_auth_account_button()
+            self._refresh_local_avatars()
+
+        self._run_in_thread(_work, _done)
 
     def _refresh_local_avatars(self) -> None:
         """本人头像变化后重新拉取并刷新账号按钮。"""
@@ -17125,7 +17527,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 if "avatar_url" in prof:
                     self._auth_avatar_url = str(prof.get("avatar_url") or "")
                 self._save_auth_state()
+                # 服务端换头像即换 URL，本地缓存必然 miss：不先种进缓存，
+                # 预览就会立刻退回「首字母」，看起来像刚上传的头像丢了。
+                if not local_img.isNull():
+                    self._seed_avatar_cache(self._auth_avatar_url, local_img)
                 self._refresh_auth_account_button()
+                self._refresh_local_avatars()
                 _set_action_hint("头像已更新。", "Avatar updated.")
                 _refresh_profile_card()
 
@@ -17918,6 +18325,32 @@ class MainWindow(QtWidgets.QMainWindow):
         if btn is None or tabs is None:
             return
         btn.setVisible(tabs.currentIndex() == 0)
+        if tabs.currentIndex() == 1:
+            # 用户已经打开任务队列看到结果：圆点熄灭（与未读消息同一套「看过即清」）。
+            self._mark_tasks_seen()
+
+    def _mark_tasks_seen(self) -> None:
+        changed = False
+        for tk in getattr(self, "_task_queue", []) or []:
+            if not tk.seen and tk.status in {"done", "failed"}:
+                tk.seen = True
+                changed = True
+        if not changed:
+            return
+        self._refresh_task_queue_ui()
+
+    def _sync_task_tab_dot(self) -> None:
+        """Bottom「任务队列」tab dot: lit while any finished task is unseen."""
+        tabs = getattr(self, "footer_tabs", None)
+        if tabs is None:
+            return
+        pending = any(
+            tk.status in {"done", "failed"} and not tk.seen
+            for tk in (getattr(self, "_task_queue", []) or [])
+        )
+        icon = dot_icon(size=14) if pending else QtGui.QIcon()
+        if tabs.tabIcon(1).cacheKey() != icon.cacheKey():
+            tabs.setTabIcon(1, icon)
 
     def _reset_progress(self):
         self.progress.setRange(0, 100)
@@ -18431,24 +18864,31 @@ class MainWindow(QtWidgets.QMainWindow):
                 card_lay.addLayout(title_row)
                 card_lay.addWidget(sub)
                 # GPT 自检结果：直接标在卡片上，说明这个盘能不能当烧录目标。
-                probe = self._gpt_probe_by_disk.get(int(d.number))
-                if probe is not None:
-                    if probe.is_usable:
-                        n = int(probe.partition_count)
-                        gpt_text = self._t(
-                            f"已检测到 GPT 分区表 · {n} 个分区",
-                            f"GPT partition table · {n} partition(s)",
-                        )
-                        gpt_tone = "ok"
-                    else:
-                        gpt_text = self._t("未检测到 GPT 分区表", "No GPT partition table")
-                        gpt_tone = "warn"
+                # 与设备信息区共用同一个结论，避免两处互相打脸。
+                pst = self._gpt_state_for_number(int(d.number))
+                if pst.usable is True:
+                    n = int(pst.count)
+                    gpt_text = self._t(
+                        f"已检测到 GPT 分区表 · {n} 个分区",
+                        f"GPT partition table · {n} partition(s)",
+                    )
+                    gpt_tone = "ok"
+                elif pst.usable is False:
+                    gpt_text = self._t("未检测到 GPT 分区表", "No GPT partition table")
+                    gpt_tone = "warn"
+                elif pst.source in ("pending", "probe"):
+                    gpt_text = self._t("GPT 状态未知（读不到设备）", "GPT unknown (device unreadable)")
+                    gpt_tone = "warn"
+                else:
+                    gpt_text = ""
+                    gpt_tone = ""
+                if gpt_text:
                     gpt_lbl = QtWidgets.QLabel(gpt_text)
                     gpt_lbl.setObjectName("diskCardGpt")
                     gpt_lbl.setProperty("tone", gpt_tone)
                     gpt_lbl.setWordWrap(True)
-                    if probe.reason:
-                        gpt_lbl.setToolTip(str(probe.reason))
+                    if pst.reason:
+                        gpt_lbl.setToolTip(str(pst.reason))
                     card_lay.addWidget(gpt_lbl)
                 if d.is_branded_reader():
                     kind = _reader_badge_kind(d)
@@ -19338,6 +19778,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._gpt_detect_busy = False
         self._gpt_detect_disk = None
         self._gpt_detect_ok = None
+        self._gpt_detect_unreadable = False
         self._gpt_detect_count = 0
         self._gpt_detect_error = ""
         self._refresh_gpt_detect_status_label()
@@ -19358,7 +19799,11 @@ class MainWindow(QtWidgets.QMainWindow):
             tone = "ok"
         elif self._gpt_detect_ok is False:
             err = (self._gpt_detect_error or "").strip()
-            text = self._t("未识别到 GPT 分区", "No GPT partitions recognized")
+            if self._gpt_detect_unreadable:
+                # 读失败：这是「读不到」，不是「没有分区」。
+                text = self._t("无法读取分区表", "Cannot read partition table")
+            else:
+                text = self._t("未识别到 GPT 分区", "No GPT partitions recognized")
             if err:
                 self.lb_gpt_detect_status.setToolTip(err)
             else:
@@ -19384,6 +19829,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if int(getattr(d, "size_bytes", 0) or 0) <= 0 and not self.cb_mock.isChecked():
             self._gpt_detect_busy = False
             self._gpt_detect_ok = False
+            self._gpt_detect_unreadable = True
             self._gpt_detect_count = 0
             self._gpt_detect_error = self._t("磁盘容量为 0，无法读取分区表。", "Disk capacity is 0; cannot read partition table.")
             self._refresh_gpt_detect_status_label()
@@ -19397,6 +19843,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._gpt_detect_busy = True
         self._gpt_detect_disk = disk_n
         self._gpt_detect_ok = None
+        self._gpt_detect_unreadable = False
         self._gpt_detect_count = 0
         self._gpt_detect_error = ""
         if hasattr(self, "btn_detect_gpt"):
@@ -19415,9 +19862,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self._gpt_detect_busy = False
             if err is not None:
+                # 读失败（无权限 / 设备离线 / 超时）不等于「没有 GPT」：标记为不可读，
+                # 由 _gpt_detect_error 说明原因，避免选择条与信息区一起误报「无 GPT」。
                 self._gpt_detect_ok = False
+                self._gpt_detect_unreadable = True
                 self._gpt_detect_count = 0
                 self._gpt_detect_error = str(err)
+                if disk_n is not None and int(disk_n) not in self._gpt_probe_by_disk:
+                    self._gpt_probe_by_disk[int(disk_n)] = gpt_probe.GptProbe(
+                        reason=str(err), readable=False
+                    )
                 if not auto:
                     self.append_log(self._t(f"分区检测失败：{err}", f"Partition detection failed: {err}"))
             else:
@@ -19432,6 +19886,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 if n > 0:
                     self._gpt = res
                 self._gpt_detect_error = "" if n > 0 else self._t("磁盘上没有可用的 GPT 分区项。", "No usable GPT partition entries on this disk.")
+                # 回写探测缓存：选择条 / 弹窗卡片 / 自动选盘都读同一份结论，
+                # 否则检测说「21 个分区」而徽标仍是旧探测的「无 GPT」。
+                if disk_n is not None and isinstance(res, dict):
+                    hdr = res.get("gpt_header") or {}
+                    self._gpt_probe_by_disk[int(disk_n)] = gpt_probe.GptProbe(
+                        has_gpt=bool(n > 0),
+                        partition_count=n,
+                        disk_guid=str(hdr.get("disk_guid") or "") if isinstance(hdr, dict) else "",
+                        names=tuple(str(p.get("name") or "") for p in parts[:6]),
+                        reason="" if n > 0 else self._gpt_detect_error,
+                    )
                 if not auto:
                     if n > 0:
                         self.append_log(self._t(f"分区检测：识别到 GPT，共 {n} 个分区。", f"Partition detection: GPT recognized, {n} partition(s)."))
@@ -19440,6 +19905,14 @@ class MainWindow(QtWidgets.QMainWindow):
             if hasattr(self, "btn_detect_gpt"):
                 self.btn_detect_gpt.setEnabled(self.current_disk() is not None)
             self._refresh_gpt_detect_status_label()
+            self._refresh_gpt_probe_hint()
+            if hasattr(self, "_disk_picker_popup") and self._disk_picker_popup is not None:
+                # 弹窗开着时卡片上的 GPT 说明已经过期：直接关掉，下次打开重建。
+                try:
+                    if self._disk_picker_popup.isVisible():
+                        self._close_disk_picker_popup()
+                except Exception:
+                    pass
             self._refresh_action_buttons_by_state()
             hex_page = getattr(self, "hex_page", None)
             if hex_page is not None and hex_page.isVisible():
@@ -19755,9 +20228,13 @@ class MainWindow(QtWidgets.QMainWindow):
         glyph = "friends" if key == "messages" else key
         icon = _main_nav_monochrome_icon(glyph, self.nav.iconSize().width(), selected=False)
         if key == "messages":
-            # 好友申请用一个小红点提示「有东西要处理」，不显示数字：
-            # 顶栏铃铛已经是圆点，两处保持同一套语言。
-            n = int((getattr(self, "_msg_unread", {}) or {}).get("friend", 0) or 0)
+            # 只要有未读就亮圆点（好友消息 / 系统通知 / 好友申请），与顶栏铃铛同源：
+            # 只看 friend 会让好友发来的消息在导航里毫无反应，用户扫一眼左侧什么也看不到。
+            unread = getattr(self, "_msg_unread", {}) or {}
+            n = sum(int(unread.get(k, 0) or 0) for k in ("system", "peer", "friend"))
+            # SSE 刚到的消息单独计一份：对账接口在会话被读过之后返回 0，
+            # 只按对账值画点会让「刚收到的消息」和「没有消息」看起来一样。
+            n += len(getattr(self, "_msg_fresh", {}) or {})
             if n > 0:
                 icon = nav_icon_with_dot(icon, size=self.nav.iconSize().width())
         return icon
@@ -19974,6 +20451,10 @@ class MainWindow(QtWidgets.QMainWindow):
         row_lay.setContentsMargins(10, 5, 10, 5)
         row_lay.setSpacing(10)
 
+        dot = QtWidgets.QLabel("")
+        dot.setObjectName("taskDot")
+        dot.setFixedSize(8, 8)
+        dot.setVisible(False)
         lb_kind = _ElidedLabel(tk.kind)
         lb_kind.setObjectName("taskKind")
         lb_kind.setFixedWidth(self.TASK_COL_KIND)
@@ -20003,6 +20484,7 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_stop.setFixedSize(24, 24)
         btn_stop.clicked.connect(lambda _=False, tid=tk.id: self.stop_task(tid))
 
+        row_lay.addWidget(dot)
         row_lay.addWidget(lb_kind)
         row_lay.addWidget(lb_target)
         row_lay.addWidget(bar, 1)
@@ -20018,6 +20500,25 @@ class MainWindow(QtWidgets.QMainWindow):
         if not isinstance(kids, dict):
             return
         pct = max(0.0, min(100.0, float(tk.progress)))
+        dot = kids.get("dot")
+        if dot is not None:
+            # 只有「已完成且没被看过」才亮：打开任务队列页签后 seen=True，圆点熄灭。
+            # 用户正停在任务队列页签时不算「新结果」，否则圆点刚亮就被自己看见。
+            on_queue_tab = (
+                hasattr(self, "footer_tabs") and self.footer_tabs.currentIndex() == 1
+            )
+            if tk.status in {"done", "failed"} and on_queue_tab:
+                tk.seen = True
+            want = tk.status in {"done", "failed"} and not tk.seen
+            if dot.isVisible() != want:
+                dot.setVisible(want)
+            if dot.property("state") != tk.status:
+                dot.setProperty("state", tk.status)
+                st = dot.style()
+                if st is not None:
+                    st.unpolish(dot)
+                    st.polish(dot)
+                dot.update()
         bar = kids.get("bar")
         if bar is not None:
             if bar.value() != int(pct):
@@ -20087,6 +20588,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 lst.addItem(item)
                 lst.setItemWidget(item, row)
                 kids = {
+                    "dot": row.findChild(QtWidgets.QLabel, "taskDot"),
                     "bar": row.findChild(QtWidgets.QProgressBar, "taskBar"),
                     "pct": row.findChild(QtWidgets.QLabel, "taskPct"),
                     "state": row.findChild(QtWidgets.QLabel, "taskState"),
@@ -20112,6 +20614,7 @@ class MainWindow(QtWidgets.QMainWindow):
             title = self._t("任务队列", "Tasks")
             badge = running or len(self._task_queue)
             self.footer_tabs.setTabText(1, f"{title} ({badge})" if badge else title)
+            self._sync_task_tab_dot()
         self._sync_task_empty_state(lst)
 
     def _sync_task_empty_state(self, lst: "QtWidgets.QListWidget") -> None:
@@ -20414,6 +20917,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 item_size.setToolTip(str(size_b))
                 self.table.setItem(i, self.COL_SIZE, item_size)
                 self.table.setItem(i, self.COL_TYPEGUID, make_partition_type_item(str(p.get("type_guid"))))
+                item_pg = QtWidgets.QTableWidgetItem(short_guid(str(p.get("unique_guid"))))
+                item_pg.setToolTip(str(p.get("unique_guid") or ""))
+                item_pg.setFlags(item_pg.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(i, self.COL_PART_GUID, item_pg)
                 self.table.setItem(i, self.COL_READ_STATUS, QtWidgets.QTableWidgetItem(self._t("未读出", "Not read")))
                 self.table.setItem(i, self.COL_FILE_PATH, QtWidgets.QTableWidgetItem(""))
                 self.table.setItem(i, self.COL_WRITE_STATUS, QtWidgets.QTableWidgetItem(self._t("未写入", "Not written")))
@@ -20598,16 +21105,73 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # 热插拔后的 GPT 自检与自动选盘
     # ------------------------------------------------------------------
-    def _gpt_probe_ready_map(self) -> Dict[int, bool]:
-        """磁盘号 → 是否有可用 GPT。
+    def _gpt_state_for_disk(self, d: Optional[Any] = None) -> GptState:
+        """一台磁盘的 GPT 结论：唯一的取值点（选择条 / 卡片 / 信息区共用）。
 
-        只收录**确实读到过**的结果：探测失败（无权限、离线）的磁盘不入表，
-        按「未知」参与排序，否则会被误判成「没有 GPT」而永远选不中。
+        优先级：当前磁盘的分区检测结果（权威，来自 ``gpt_tool list``）>
+        热插拔扇区探测（``gpt_probe``）> 正在探测/检测（未知）。
+
+        ``readable=False``（无权限 / 设备离线 / 短读）一律返回 ``usable=None``：
+        读不到不等于没有 GPT，否则没管理员权限的用户会一直看到「无 GPT」。
+        """
+        if d is None:
+            d = self.current_disk()
+        if d is None:
+            return GptState()
+        return self._gpt_state_for_number(int(d.number))
+
+    def _gpt_state_for_number(self, num: int) -> GptState:
+        num = int(num)
+        # 1) 分区检测结论：只对「检测时选中的那台磁盘」有效。
+        if self._gpt_detect_ok is not None and self._gpt_detect_disk == num and not self._gpt_detect_busy:
+            gpt = self._gpt if isinstance(self._gpt, dict) else {}
+            parts = list(gpt.get("partitions") or [])
+            names = tuple(str(p.get("name") or "") for p in parts[:6])
+            hdr = gpt.get("gpt_header") or {}
+            return GptState(
+                # 读失败（无权限 / 离线）是「未知」，不是「没有 GPT」。
+                usable=None if self._gpt_detect_unreadable else bool(self._gpt_detect_ok),
+                count=int(self._gpt_detect_count or 0),
+                disk_guid=str(hdr.get("disk_guid") or "") if isinstance(hdr, dict) else "",
+                names=names,
+                reason=str(self._gpt_detect_error or ""),
+                source="detect",
+            )
+        # 2) 扇区探测结论。
+        probe = self._gpt_probe_by_disk.get(num)
+        if probe is not None:
+            if getattr(probe, "readable", True):
+                return GptState(
+                    usable=bool(probe.is_usable),
+                    count=int(probe.partition_count or 0),
+                    disk_guid=str(getattr(probe, "disk_guid", "") or ""),
+                    names=tuple(getattr(probe, "names", ()) or ()),
+                    reason=str(getattr(probe, "reason", "") or ""),
+                    source="probe",
+                )
+            return GptState(
+                usable=None,
+                reason=str(getattr(probe, "reason", "") or ""),
+                source="probe",
+            )
+        # 3) 还没结论。
+        if num in self._gpt_probe_pending or (self._gpt_detect_busy and self._gpt_detect_disk == num):
+            return GptState(usable=None, source="pending")
+        return GptState()
+
+    def _gpt_probe_ready_map(self) -> Dict[int, bool]:
+        """磁盘号 → 是否有可用 GPT（只收录**确实读到过**的结论）。
+
+        探测失败（无权限、离线）或仍在检测的磁盘不入表，按「未知」参与排序，
+        否则会被误判成「没有 GPT」而永远选不中。
         """
         out: Dict[int, bool] = {}
-        for num, probe in (self._gpt_probe_by_disk or {}).items():
-            if probe is not None and getattr(probe, "readable", True):
-                out[int(num)] = bool(probe.is_usable)
+        numbers = set(int(n) for n in (self._gpt_probe_by_disk or {}))
+        numbers |= {int(d.number) for d in (self._disks or [])}
+        for num in numbers:
+            st = self._gpt_state_for_number(num)
+            if st.usable is not None:
+                out[int(num)] = bool(st.usable)
         return out
 
     def _probe_inserted_disks_gpt(self, disks: Optional[List[Any]] = None) -> None:
@@ -20663,15 +21227,31 @@ class MainWindow(QtWidgets.QMainWindow):
             self._auto_select_burner_disk(announce=True)
             self._sync_disk_picker_button()
             self._refresh_gpt_probe_hint()
+            self._ensure_gpt_detect_for_current()
 
         self._run_in_thread(_work, _done)
 
+    def _ensure_gpt_detect_for_current(self) -> None:
+        """保证当前选中磁盘有权威的分区检测结果。
+
+        探测（扇区读）与检测（gpt_tool list）是两条通道；只跑探测会让选择条
+        有结论、设备信息区却停在「尚未检测分区」，两处又对不上。
+        """
+        d = self.current_disk()
+        if d is None or self.cb_mock.isChecked():
+            return
+        num = int(d.number)
+        if self._gpt_detect_busy and self._gpt_detect_disk == num:
+            return
+        if self._gpt_detect_disk == num and self._gpt_detect_ok is not None:
+            return
+        self._start_gpt_detect(auto=True)
+
     def _disk_gpt_usable(self, d: Optional[Any]) -> bool:
-        """当前磁盘是否「符合要求」：探测到可用的 GPT 分区表。"""
+        """当前磁盘是否「符合要求」：确认有可用的 GPT 分区表。"""
         if d is None:
             return False
-        probe = self._gpt_probe_by_disk.get(int(d.number))
-        return bool(probe is not None and probe.is_usable)
+        return self._gpt_state_for_number(int(d.number)).usable is True
 
     def _confirm_disk_switch(self, cur: Any, target: Any) -> bool:
         """已有合格设备时，问用户要不要切到新插入的设备。"""
@@ -20725,12 +21305,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._auto_selected_disk = int(target.number)
         self.on_disk_changed()
         if announce:
-            probe = self._gpt_probe_by_disk.get(int(target.number))
-            if probe is not None and probe.is_usable:
+            st = self._gpt_state_for_number(int(target.number))
+            if st.usable is True:
                 self.append_log(
                     self._t(
-                        f"已自动选中 {target.short_title}：检测到 GPT 分区表（{probe.partition_count} 个分区）。",
-                        f"Auto-selected {target.short_title}: GPT partition table found ({probe.partition_count} partition(s)).",
+                        f"已自动选中 {target.short_title}：检测到 GPT 分区表（{st.count} 个分区）。",
+                        f"Auto-selected {target.short_title}: GPT partition table found ({st.count} partition(s)).",
                     )
                 )
             else:
@@ -20742,39 +21322,44 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
 
     def _refresh_gpt_probe_hint(self) -> None:
-        """顶部选择条上的 GPT 自检说明（有 GPT 才显示绿色提示）。"""
+        """顶部选择条上的 GPT 自检说明（与设备信息区共用同一个结论）。"""
         if not hasattr(self, "lb_disk_picker_gpt"):
             return
         d = self.current_disk()
-        probe = self._gpt_probe_by_disk.get(int(d.number)) if d is not None else None
         if d is None:
             self.lb_disk_picker_gpt.hide()
             return
-        if probe is None:
-            if int(d.number) in self._gpt_probe_pending:
-                self.lb_disk_picker_gpt.setText(self._t("检测分区表…", "Checking GPT…"))
-                self.lb_disk_picker_gpt.setProperty("tone", "busy")
-                self.lb_disk_picker_gpt.setToolTip("")
-                self.lb_disk_picker_gpt.show()
-            else:
-                self.lb_disk_picker_gpt.hide()
-        elif probe.is_usable:
-            n = int(probe.partition_count)
+        st = self._gpt_state_for_disk(d)
+        if st.usable is True:
+            n = int(st.count)
             self.lb_disk_picker_gpt.setText(self._t(f"GPT · {n} 分区", f"GPT · {n} part."))
             self.lb_disk_picker_gpt.setProperty("tone", "ok")
-            names = "、".join([x for x in probe.names[:6] if x]) or "—"
+            names = "、".join([x for x in (st.names or ()) if x]) or "—"
             self.lb_disk_picker_gpt.setToolTip(
                 self._t(
-                    f"已检测到 GPT 分区表，共 {n} 个分区。\n磁盘 GUID：{probe.disk_guid or '—'}\n前几个分区：{names}",
-                    f"GPT partition table detected, {n} partition(s).\nDisk GUID: {probe.disk_guid or '—'}\nFirst partitions: {names}",
+                    f"已检测到 GPT 分区表，共 {n} 个分区。\n磁盘 GUID：{st.disk_guid or '—'}\n前几个分区：{names}",
+                    f"GPT partition table detected, {n} partition(s).\nDisk GUID: {st.disk_guid or '—'}\nFirst partitions: {names}",
                 )
             )
             self.lb_disk_picker_gpt.show()
-        else:
+        elif st.usable is False:
             self.lb_disk_picker_gpt.setText(self._t("无 GPT", "No GPT"))
             self.lb_disk_picker_gpt.setProperty("tone", "warn")
-            self.lb_disk_picker_gpt.setToolTip(str(probe.reason or ""))
+            self.lb_disk_picker_gpt.setToolTip(str(st.reason or ""))
             self.lb_disk_picker_gpt.show()
+        elif st.source == "pending":
+            self.lb_disk_picker_gpt.setText(self._t("检测分区表…", "Checking GPT…"))
+            self.lb_disk_picker_gpt.setProperty("tone", "busy")
+            self.lb_disk_picker_gpt.setToolTip("")
+            self.lb_disk_picker_gpt.show()
+        elif st.source == "probe":
+            # 读不到（无权限 / 设备离线）：是「未知」，不是「没有 GPT」。
+            self.lb_disk_picker_gpt.setText(self._t("GPT 未知", "GPT unknown"))
+            self.lb_disk_picker_gpt.setProperty("tone", "busy")
+            self.lb_disk_picker_gpt.setToolTip(str(st.reason or ""))
+            self.lb_disk_picker_gpt.show()
+        else:
+            self.lb_disk_picker_gpt.hide()
         _polish_dynamic_props(self.lb_disk_picker_gpt)
 
     def _sync_disk_list_after_hotplug(self) -> None:
@@ -20879,21 +21464,35 @@ class MainWindow(QtWidgets.QMainWindow):
                     ok, msg = bool(res[0]), str(res[1] or "")
                 if not ok:
                     self.append_log(self._t(f"断开设备失败：{msg}", f"Disconnect failed: {msg}"))
+                    if "administrator" in msg.lower():
+                        detail_zh = "需要管理员权限：请以管理员身份重新运行本程序后再断开。"
+                        detail_en = "Administrator rights are required: restart this app as administrator and retry."
+                    else:
+                        detail_zh = "卷仍被占用（有程序正在使用该磁盘），请先关闭相关程序再试。"
+                        detail_en = "A volume is still in use by another program; close it and retry."
                     QtWidgets.QMessageBox.warning(
                         self,
                         self._t("断开失败", "Disconnect Failed"),
                         self._t(
-                            f"无法安全断开设备：{msg}\n\n可能需要管理员权限，或卷仍被占用。",
-                            f"Could not safely disconnect: {msg}\n\nAdministrator rights may be required, or a volume is still in use.",
+                            f"无法安全断开设备：{msg}\n\n{detail_zh}",
+                            f"Could not safely disconnect: {msg}\n\n{detail_en}",
                         ),
                     )
                     return
-                self.append_log(
-                    self._t(
-                        f"已安全断开 PhysicalDrive{disk_number}，可从设备列表移除。",
-                        f"Safely disconnected PhysicalDrive{disk_number}.",
+                if "offline" in msg and "not supported" in msg.lower():
+                    self.append_log(
+                        self._t(
+                            f"PhysicalDrive{disk_number} 已卸载卷（该设备不支持离线），可以安全拔线。",
+                            f"PhysicalDrive{disk_number}: volumes unmounted (offline unsupported); safe to unplug.",
+                        )
                     )
-                )
+                else:
+                    self.append_log(
+                        self._t(
+                            f"已安全断开 PhysicalDrive{disk_number}，可从设备列表移除。",
+                            f"Safely disconnected PhysicalDrive{disk_number}.",
+                        )
+                    )
                 self._hidden_letters_by_serial.pop(serial_key, None)
                 self._disconnected_disk_numbers.add(disk_number)
                 self._remove_disk_from_list(disk_number)
@@ -20935,13 +21534,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setRowCount(0)
         self._device_info_sidebar_text = ""
         self._device_info_sidebar_disk = None
+        # 与被移除设备相关的缓存/状态全部失效，否则新选中的设备会沿用旧结论。
+        self._gpt_probe_by_disk.pop(int(disk_number), None)
+        self._gpt_probe_pending.discard(int(disk_number))
+        self._switch_declined.discard(int(disk_number))
+        if self._auto_selected_disk == int(disk_number):
+            self._auto_selected_disk = None
         self._reset_gpt_detect_status()
+        # 弹窗若开着，里面仍有被移除的设备卡片。
+        self._close_disk_picker_popup()
         if not keep:
             self._device_online_state = None
             self._apply_device_online_ui(None, 0)
         self._sync_disk_picker_button()
+        self._refresh_gpt_probe_hint()
         self._refresh_device_info_panel()
         self._refresh_action_buttons_by_state()
+        if keep:
+            # 新选中的设备要重新探测在线状态与分区表（与 on_disk_changed 一致），
+            # 否则分区表、part_map、分区数都还是上一台设备的。
+            self._probe_device_connection_async()
+            self._refresh_mem_defaults()
+            self._start_gpt_detect(auto=True)
+        else:
+            self._refresh_mem_defaults()
 
     @QtCore.Slot()
     def on_restore_drive_letters(self) -> None:
@@ -22615,6 +23231,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 item_size.setToolTip(str(size_b))
                 self.image_table.setItem(i, self.COL_SIZE, item_size)
                 self.image_table.setItem(i, self.COL_TYPEGUID, make_partition_type_item(str(pt.get("type_guid"))))
+                item_ipg = QtWidgets.QTableWidgetItem(short_guid(str(pt.get("unique_guid"))))
+                item_ipg.setToolTip(str(pt.get("unique_guid") or ""))
+                item_ipg.setFlags(item_ipg.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+                self.image_table.setItem(i, self.COL_PART_GUID, item_ipg)
                 self.image_table.setItem(i, self.COL_READ_STATUS, QtWidgets.QTableWidgetItem(self._t("未读出", "Not read")))
                 self.image_table.setItem(i, self.COL_FILE_PATH, QtWidgets.QTableWidgetItem(""))
                 self.image_table.setItem(i, self.COL_WRITE_STATUS, QtWidgets.QTableWidgetItem(self._t("未写入", "Not written")))

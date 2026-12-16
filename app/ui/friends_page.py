@@ -1799,6 +1799,8 @@ class FriendsPage(QtWidgets.QWidget):
     chat_requested = QtCore.Signal(dict)
     detail_requested = QtCore.Signal(dict)
     link_copy_requested = QtCore.Signal(str)
+    # 用户真正打开了某个会话（peer_key）：宿主据此熄灭导航圆点。
+    conversation_opened = QtCore.Signal(str)
 
     TAB_FRIENDS = "friends"
     TAB_CLOUD = "cloud"
@@ -2228,6 +2230,11 @@ class FriendsPage(QtWidgets.QWidget):
         self.detail_panel.set_blocked(
             str(payload.get("status") or "").lower() == "blocked"
         )
+        # 用户主动打开了这个会话：宿主可以熄灭对应的导航圆点。
+        try:
+            self.conversation_opened.emit(key)
+        except Exception:
+            pass
         self._load_messages(key)
 
     def current_peer(self) -> dict:
@@ -2608,12 +2615,30 @@ class FriendsPage(QtWidgets.QWidget):
                 pass
         if peer_id == self.chat_panel.peer_key():
             self.chat_panel.append_message(msg)
-            if from_user and from_user != me:
+            # 只有用户真的在看这一屏才算已读：窗口最小化 / 失焦 / 停在别的页面时
+            # 自动 mark_read 会把服务端未读清零，导航圆点随即消失，
+            # 用户回来时完全看不到「刚才来过消息」。
+            if from_user and from_user != me and self._user_is_watching():
                 self._mark_read(peer_id)
             return
         if from_user != me:
             self.list_panel.bump_unread(peer_id, 1)
         self.list_panel.update_preview(peer_id, str(msg.get("body") or ""))
+
+    def _user_is_watching(self) -> bool:
+        """这一屏是否真的在用户眼前：可见 + 窗口激活（不是最小化 / 被别的应用盖住）。
+
+        自动已读必须以此为前提，否则后台收消息也会把未读清零，圆点永远不亮。
+        """
+        try:
+            if not self.isVisible():
+                return False
+            win = self.window()
+            if win is None or not win.isActiveWindow():
+                return False
+            return not bool(win.isMinimized())
+        except Exception:
+            return False
 
     def receive_presence(self, data: dict) -> None:
         """SSE ``presence``：就地更新好友行与当前会话头。"""
@@ -2762,7 +2787,8 @@ class FriendsPage(QtWidgets.QWidget):
     def _on_share_download(self, payload: dict) -> None:
         """下载好友分享的对象（按分享消息授权，不占我的配额）。"""
         row = self._share_row_from_payload(payload)
-        if not row["ref_id"]:
+        # 设备档案分享没有单一 ref_id：整份档案按 entity_id 逐个下载。
+        if not row["ref_id"] and not row.get("entity_id"):
             self._notify(self._t("这条分享没有可下载的对象", "This share has nothing to download"))
             return
         handler = (self._host_ctx() or {}).get("share_download")
@@ -2774,7 +2800,7 @@ class FriendsPage(QtWidgets.QWidget):
     def _on_share_copy(self, payload: dict) -> None:
         """保存一份到我的云盘（可关联设备，也可作为单独文件）。"""
         row = self._share_row_from_payload(payload)
-        if not row["ref_id"]:
+        if not row["ref_id"] and not row.get("entity_id"):
             self._notify(self._t("这条分享没有可保存的对象", "This share has nothing to save"))
             return
         handler = (self._host_ctx() or {}).get("cloud_copy_from_share")

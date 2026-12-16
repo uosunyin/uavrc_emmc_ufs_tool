@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .common import DiskInfo, annotate_branded_readers, parse_physicaldrive_number
 
@@ -303,27 +303,84 @@ def hide_drive_letters(disk: Union[DiskInfo, int]) -> Tuple[bool, str, List[str]
     return ok, msg, [letter for _pn, letter in removed]
 
 
+def list_partition_volumes(disk_number: int) -> List[Tuple[int, str]]:
+    """(partition_number, volume_guid_path) pairs for one physical disk.
+
+    Many reader stacks expose partitions **without a drive letter**: only a
+    ``\\\\?\\Volume{...}\\`` access path. Keying the disconnect on letters alone meant the
+    unmount loop never ran for those disks (verified on a real EMMC U3 PLUS with
+    21 letter-less partitions), so we need the volume paths too.
+    """
+    try:
+        data = _ps_json(
+            f"Get-Partition -DiskNumber {int(disk_number)} -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.AccessPaths } | "
+            "Select-Object PartitionNumber,AccessPaths | ConvertTo-Json -Compress",
+            timeout=20,
+        )
+    except Exception:
+        return []
+    if data is None:
+        return []
+    items = data if isinstance(data, list) else [data]
+    out: List[Tuple[int, str]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            pn = int(it.get("PartitionNumber"))
+        except (TypeError, ValueError):
+            continue
+        paths = it.get("AccessPaths")
+        if isinstance(paths, str):
+            paths = [paths]
+        for p in paths or []:
+            s = str(p or "").strip()
+            # Only volume GUID paths: a drive-letter path is handled separately.
+            if s.upper().startswith("\\\\?\\VOLUME{"):
+                out.append((pn, s))
+                break
+    out.sort(key=lambda t: t[0])
+    return out
+
+
 def disconnect_disk(disk: Union[DiskInfo, int]) -> Tuple[bool, str]:
     """
     Safely detach ONE physical disk instead of yanking the cable.
 
-    Flushes the volume cache, removes the volume access paths and takes the disk
-    offline, all in a single PowerShell process (one process per partition would
-    take ~1.2s each). Requires administrator rights, like hiding letters.
-    The disk stays visible to Get-Disk but is unusable until re-plugged or
-    brought online again.
+    Stages, all in a single PowerShell process (one process per partition would
+    take ~1.2s each), for every volume of the disk:
+
+    1. flush the volume cache (``Write-VolumeCache``);
+    2. release it: ``Remove-PartitionAccessPath`` for drive letters,
+       ``fsutil volume dismount`` for letter-less volumes;
+    3. try ``Set-Disk -IsOffline``;
+    4. if offline is unsupported, force-dismount the remaining volumes.
+
+    Requires administrator rights, like hiding letters.
+
+    **Best effort, and never ejects.** Removable media cannot be taken offline
+    at all (``Removable media cannot be set to offline``), and volume GUID paths
+    cannot be removed (``Cannot remove a volume GUID path``) - both verified on
+    hardware. So the success criterion is "every volume was released", not
+    "the disk went offline". We deliberately do not eject the device: the user
+    keeps working with it after unplugging the storage safely.
     """
     n = int(disk.number) if isinstance(disk, DiskInfo) else int(disk)
     if not is_admin():
         return False, "administrator privileges required"
     pairs = list_partition_letters(n)
+    vols = list_partition_volumes(n)
     items = ",".join(
         "@{P=%d;L='%s'}" % (int(pn), str(letter).strip().upper().replace("'", ""))
         for pn, letter in pairs
     )
+    vol_list = ",".join("'%s'" % v.replace("'", "") for _pn, v in vols)
     cmd = (
         "$ErrorActionPreference = 'Continue'; "
+        "$offlineOk = $false; "
         f"$targets = @({items}); "
+        f"$vols = @({vol_list}); "
         "foreach ($t in $targets) { "
         "  try { "
         f"    Write-VolumeCache -DriveLetter $t.L -ErrorAction Stop; "
@@ -335,10 +392,28 @@ def disconnect_disk(disk: Union[DiskInfo, int]) -> Tuple[bool, str]:
         "    Write-Output ('UNMOUNT ' + $t.L) "
         "  } catch { Write-Output ('UNMOUNTFail ' + $t.L + ' ' + $_.Exception.Message) } "
         "} "
+        # Letter-less volumes: flush then dismount by volume GUID path.
+        "foreach ($v in $vols) { "
+        "  try { Write-VolumeCache -Path $v -ErrorAction Stop; "
+        "    Write-Output ('FLUSH ' + $v) } "
+        "  catch { Write-Output ('FLUSHFail ' + $v + ' ' + $_.Exception.Message) } "
+        "  try { & fsutil.exe volume dismount $v | Out-Null; "
+        "    if ($LASTEXITCODE -eq 0) { Write-Output ('UNMOUNT ' + $v) } "
+        "    else { Write-Output ('UNMOUNTFail ' + $v + ' fsutil exit=' + $LASTEXITCODE) } } "
+        "  catch { Write-Output ('UNMOUNTFail ' + $v + ' ' + $_.Exception.Message) } "
+        "} "
         "try { "
         f"  Set-Disk -Number {n} -IsOffline $true -ErrorAction Stop; "
-        "  Write-Output 'OFFLINE ok' "
-        "} catch { Write-Output ('OFFLINEFail ' + $_.Exception.Message) }"
+        "  $offlineOk = $true; Write-Output 'OFFLINE ok' "
+        "} catch { Write-Output ('OFFLINEFail ' + $_.Exception.Message) } "
+        # Offline unsupported (removable media): force-dismount what is left.
+        "if (-not $offlineOk) { "
+        "  foreach ($v in $vols) { "
+        "    try { & fsutil.exe volume dismount $v | Out-Null; "
+        "      Write-Output ('DISMOUNT ' + $v) } "
+        "    catch { Write-Output ('DISMOUNTFail ' + $v + ' ' + $_.Exception.Message) } "
+        "  } "
+        "} "
     )
     try:
         r = subprocess.run(
@@ -351,15 +426,59 @@ def disconnect_disk(disk: Union[DiskInfo, int]) -> Tuple[bool, str]:
     except Exception as e:
         return False, str(e)
     out = (r.stdout or "") + "\n" + (r.stderr or "")
+    return classify_disconnect_output(out, pairs, volumes=[v for _pn, v in vols], returncode=r.returncode)
+
+
+def _short_list(items: List[str], limit: int = 3) -> str:
+    """Volume paths are long; show a few and count the rest."""
+    if not items:
+        return ""
+    shown = ", ".join(items[:limit])
+    if len(items) > limit:
+        shown += f" (+{len(items) - limit} more)"
+    return shown
+
+
+def classify_disconnect_output(    out: str,
+    pairs: List[Tuple[int, str]],
+    *,
+    volumes: Optional[List[str]] = None,
+    returncode: int = 0,
+) -> Tuple[bool, str]:
+    """把断电脚本的输出判定成 (ok, message)。
+
+    纯函数，便于离屏测试（见 ``tools/verify_disconnect_best_effort.py``）。
+
+    判成功的原则是**卷是否都释放了**，而不是离线开关是否成功：可移动介质
+    根本无法离线（``Removable media cannot be set to offline``），但卷卸载后
+    拔线就是安全的。``volumes`` 是无盘符卷的 GUID 路径，和盘符一起算作「待释放」。
+    """
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
     errors = [
-        ln.strip()
-        for ln in out.splitlines()
-        if ln.strip().startswith(("FLUSHFail", "UNMOUNTFail", "OFFLINEFail"))
+        ln for ln in lines if ln.startswith(("FLUSHFail", "UNMOUNTFail", "OFFLINEFail", "DISMOUNTFail"))
     ]
-    if "OFFLINE ok" not in out:
-        if errors:
-            return False, "; ".join(errors)
-        return False, (r.stderr or r.stdout or f"exit={r.returncode}").strip()[:400]
+    released = {ln.split(" ", 1)[1].strip() for ln in lines if ln.startswith(("UNMOUNT ", "DISMOUNT "))}
+    wanted = {str(letter).strip().upper().replace("'", "") for _pn, letter in pairs}
+    wanted |= {str(v).strip().upper() for v in (volumes or [])}
+    released = {r.upper() for r in released}
+    offline_ok = "OFFLINE ok" in out
+    if wanted and not (wanted <= released):
+        stuck = _short_list(sorted(wanted - released))
+        detail = "; ".join(errors) or (out or f"exit={returncode}").strip()[:400]
+        return False, f"{detail} (volumes still mounted: {stuck})"
+    if not wanted and not offline_ok:
+        # Removable media can never go offline; with nothing mounted there is
+        # nothing to release, so this is not a failure. The explanatory text
+        # ("Removable media cannot be set to offline") is on its own line, so
+        # match the whole output, not just the OFFLINEFail line.
+        if "removable media" in (out or "").lower():
+            return True, "no mounted volumes; removable media cannot go offline; safe to unplug"
+        detail = "; ".join(errors) or (out or f"exit={returncode}").strip()[:400]
+        return False, detail
+    if offline_ok:
+        return True, ("offline; " + "; ".join(errors)) if errors else "offline"
+    # Volumes are all released; only the offline switch was unsupported.
+    msg = "volumes unmounted; offline not supported; safe to unplug"
     if errors:
-        return True, "offline; " + "; ".join(errors)
-    return True, "offline"
+        msg += "; " + "; ".join(errors)
+    return True, msg

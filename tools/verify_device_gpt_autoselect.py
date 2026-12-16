@@ -293,8 +293,129 @@ def test_wiring() -> None:
     finally:
         win._confirm_disk_switch = real_confirm  # type: ignore[method-assign]
 
+    # --- 结论一致性：选择条 / 卡片 / 信息区只能有一个 GPT 结论 ---
+    # 不可读（无权限 / 离线）是「未知」，绝不能在选择条上显示成「无 GPT」。
+    win._disks = [make_disk(81, 8, "emmc_u3_plus")]
+    win._suppress_disk_changed = True
+    win.combo_disk.clear()
+    win.combo_disk.addItem(win._disks[0].display)
+    win.combo_disk.setCurrentIndex(0)
+    win._suppress_disk_changed = False
+    win._reset_gpt_detect_status()
+    win._gpt_probe_by_disk = {81: gpt_probe.GptProbe(reason="Access denied", readable=False)}
+    win._refresh_gpt_probe_hint()
+    qapp.processEvents()
+    txt = win.lb_disk_picker_gpt.text()
+    check("不可读时不显示「无 GPT」", "无 GPT" not in txt and "No GPT" not in txt, txt)
+    check("不可读时显示为未知", win.lb_disk_picker_gpt.property("tone") == "busy", txt)
+
+    # 分区检测完成后，选择条必须与检测计数一致（而不是沿用旧探测结论）。
+    win._gpt_probe_by_disk = {81: gpt_probe.GptProbe(has_gpt=False, reason="stale")}
+    win._gpt_detect_disk = 81
+    win._gpt_detect_ok = True
+    win._gpt_detect_count = 7
+    win._gpt_detect_busy = False
+    win._gpt_detect_unreadable = False
+    win._gpt = {"gpt_header": {"disk_guid": "g-81"}, "partitions": [{"name": f"p{i}"} for i in range(7)]}
+    win._refresh_gpt_probe_hint()
+    qapp.processEvents()
+    check("检测后选择条与检测计数一致", "7" in win.lb_disk_picker_gpt.text(), win.lb_disk_picker_gpt.text())
+    check("检测后选择条为 ok 语气", win.lb_disk_picker_gpt.property("tone") == "ok")
+
+    # 检测读失败：既不能报「无 GPT」，也不能把分区表当成空的。
+    win._gpt_detect_ok = False
+    win._gpt_detect_unreadable = True
+    win._gpt_detect_error = "Access is denied"
+    win._gpt = None
+    win._refresh_gpt_detect_status_label()
+    win._refresh_gpt_probe_hint()
+    qapp.processEvents()
+    check(
+        "检测失败不报「未识别到 GPT 分区」",
+        "未识别到 GPT 分区" not in win.lb_gpt_detect_status.text(),
+        win.lb_gpt_detect_status.text(),
+    )
+
+    # --- 断开后重新同步 ---
+    win._disks = [make_disk(91, 8), make_disk(92, 16)]
+    win._suppress_disk_changed = True
+    win.combo_disk.clear()
+    for d in win._disks:
+        win.combo_disk.addItem(d.display)
+    win.combo_disk.setCurrentIndex(0)
+    win._suppress_disk_changed = False
+    win._gpt_probe_by_disk = {
+        91: gpt_probe.GptProbe(has_gpt=True, partition_count=3),
+        92: gpt_probe.GptProbe(has_gpt=True, partition_count=4),
+    }
+    win._gpt_detect_disk = 91
+    win._gpt_detect_ok = True
+    win._gpt_detect_count = 3
+    win._gpt_detect_busy = False
+    win._gpt = {"partitions": [{"name": "a"}]}
+    win._auto_selected_disk = 91
+    calls = []
+    real_probe_conn = win._probe_device_connection_async
+    real_start_detect = win._start_gpt_detect
+    win._probe_device_connection_async = lambda: calls.append("online")  # type: ignore[method-assign]
+    win._start_gpt_detect = lambda auto=False: calls.append(f"detect:{auto}")  # type: ignore[method-assign]
+    try:
+        win._remove_disk_from_list(91)
+        qapp.processEvents()
+    finally:
+        win._probe_device_connection_async = real_probe_conn  # type: ignore[method-assign]
+        win._start_gpt_detect = real_start_detect  # type: ignore[method-assign]
+    check("断开后从列表移除", [int(d.number) for d in win._disks] == [92], str(win._disks))
+    check("断开后选中剩余设备", win.current_disk() is not None and int(win.current_disk().number) == 92)
+    check("断开后清空旧分区表", win._gpt is None and win.table.rowCount() == 0)
+    check("断开后清除该盘的探测缓存", 91 not in win._gpt_probe_by_disk, str(win._gpt_probe_by_disk))
+    check("断开后重新探测在线状态", "online" in calls, str(calls))
+    check("断开后对新设备重跑分区检测", "detect:True" in calls, str(calls))
+
+    # 全部断开：不能残留分区表或旧设备结论。
+    win._remove_disk_from_list(92)
+    qapp.processEvents()
+    check("全部断开后列表为空", win._disks == [], str(win._disks))
+    check("全部断开后无选中设备", win.current_disk() is None)
+
     win.close()
     qapp.processEvents()
+
+
+def test_partition_identity() -> None:
+    """类型 GUID 相同的分区必须仍能区分（真实 eMMC 的 21 个分区就是如此）。"""
+    import main as app_main
+
+    same_type = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+    label, _color = app_main.partition_type_label(same_type)
+    check("已知类型显示短标签", label == "data", label)
+
+    guids = [
+        "ccc864d7-0000-4000-8000-00000000f3ea",
+        "9b24b7a2-0000-4000-8000-0000000083d6",
+    ]
+    shorts = [app_main.short_guid(g) for g in guids]
+    check("短 GUID 足够区分不同分区", shorts[0] != shorts[1], str(shorts))
+    check("短 GUID 远短于完整 GUID", all(len(s) < 20 for s in shorts), str(shorts))
+    check("空 GUID 有占位符", app_main.short_guid("") == "—")
+    check("非标准格式不崩溃", bool(app_main.short_guid("abcdef")))
+
+    # 表结构：两张表都要有「分区GUID」列，且列常量与表头一一对应。
+    from PySide6 import QtWidgets as _QW
+
+    qapp = _QW.QApplication.instance() or _QW.QApplication(sys.argv[:1])
+    win = app_main.MainWindow()
+    try:
+        check("主表列数与表头一致", win.table.columnCount() == len(
+            ["选", "#", "分区名称", "起始LBA(hex)", "结束LBA(hex)", "起始偏移(hex)", "大小", "TypeGUID", "分区GUID", "读出状态", "文件路径", "写入状态", "备份"]
+        ), str(win.table.columnCount()))
+        hdr = [win.table.horizontalHeaderItem(i).text() for i in range(win.table.columnCount())]
+        check("主表有分区GUID列", hdr[win.COL_PART_GUID] in ("分区GUID", "Partition GUID"), str(hdr))
+        check("主表备份列仍在最后", hdr[win.COL_BACKUP] in ("备份", "Backup"), str(hdr))
+        check("镜像表容得下共享列常量", win.image_table.columnCount() > win.COL_WRITE_STATUS, str(win.image_table.columnCount()))
+    finally:
+        win.close()
+        qapp.processEvents()
 
 
 def main() -> int:
@@ -304,6 +425,8 @@ def main() -> int:
     test_autoselect()
     print("[界面接线]")
     test_wiring()
+    print("[分区标识]")
+    test_partition_identity()
     failed = [n for n, ok, _ in CHECKS if not ok]
     print()
     if failed:

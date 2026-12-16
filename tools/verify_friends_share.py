@@ -675,6 +675,97 @@ def main() -> int:
     check("同名文件不覆盖", "dest = _unique_path(" in _main_src)
 
     print()
+    print("[16] 档案分享：先校验「已上云 + 有云端文件」，只发云端文件")
+    check("有前置校验方法", "def _friends_archive_share_check" in _main_src)
+    check("有「现在上传」方法", "def _friends_archive_upload_now" in _main_src)
+    check("有只统计云端文件的解析", "def _friends_resolve_archive_share" in _main_src)
+    check(
+        "host_ctx 接上校验与上传",
+        '"archive_share_check"' in _main_src and '"archive_upload_now"' in _main_src,
+    )
+    check(
+        "host_ctx 的 resolve_entity_share 指向新解析",
+        '"resolve_entity_share": self._friends_resolve_archive_share' in _main_src,
+    )
+    check(
+        "解析只统计云端清单",
+        "_cloud_vault_status(entity_id)" in _main_src
+        and "file_count" in _main_src,
+    )
+    check("选择器先过闸门", "_archive_share_gate(host, host_ctx, eid, t_fn)" in _chat_share_src)
+    check(
+        "闸门给「现在上传」",
+        "现在上传" in _chat_share_src and "archive_upload_now" in _chat_share_src,
+    )
+    check(
+        "不再用本地全量文件数兜底",
+        'extra.setdefault("file_count"' not in _chat_share_src,
+    )
+
+    print()
+    print("[17] 接收侧：默认另存为设备档案（可重命名 / 可并入），下载按档案名建目录")
+    from ui.save_target import SaveTargetDialog  # noqa: E402
+
+    _st = SaveTargetDialog(
+        entity_names={"e_mine": "我的主板"},
+        t_fn=lambda zh, en: zh,
+        archive_mode=True,
+        default_name="分享来的档案",
+    )
+    check("档案模式默认新建", _st._standalone.isChecked())
+    check("档案名默认填分享来的名字", _st._name_edit.text() == "分享来的档案")
+    check("新建时返回名字", _st.target().get("name") == "分享来的档案", str(_st.target()))
+    _st._device.setChecked(True)
+    check("并入时返回目标 id", _st.target().get("target_entity_id") == "e_mine", str(_st.target()))
+    check("并入时不再带名字", _st.target().get("name") == "")
+    check("有建档案的方法", "def _friends_create_archive_for_share" in _main_src)
+    check("按档案名建下载目录", "_safe_folder_name(name)" in _main_src)
+    check(
+        "档案下载走云端清单",
+        "list_shared_archive_files" in _main_src and "def _friends_share_download_archive" in _main_src,
+    )
+    check(
+        "后端提供档案文件清单",
+        "/messages/share/archive-files"
+        in io.open(os.path.join(ROOT, "backend", "api", "app", "main.py"), encoding="utf-8").read(),
+    )
+    _cc_src = io.open(os.path.join(ROOT, "app", "cloud_sync", "client.py"), encoding="utf-8").read()
+    check("客户端有档案清单接口", "def list_shared_archive_files" in _cc_src)
+    check("档案名做目录名时清理非法字符", app_main._safe_folder_name('a/b:c*?') == "a_b_c__")
+
+    print()
+    print("[18] 图谱分享：与聊天窗同一套限制，完成后有「关闭 / 查看分享记录」")
+    _gs_src = _main_src[
+        _main_src.find("def _file_graph_share_action") : _main_src.find("def _graph_create_link", _main_src.find("def _file_graph_share_action"))
+    ]
+    if not _gs_src:
+        _gs_src = _main_src[_main_src.find("def _file_graph_share_action") :][:9000]
+    check("图谱分享也校验档案上云", "_friends_archive_share_check(node_id)" in _gs_src)
+    check("图谱分享按云端清单统计", "_friends_resolve_archive_share(kind, node_id)" in _gs_src)
+    _graph_js = io.open(
+        os.path.join(ROOT, "app", "file_graph", "web", "graph.js"), encoding="utf-8"
+    ).read()
+    check(
+        "完成后显示关闭 / 查看记录",
+        'doneRow.style.display = ""' in _graph_js
+        and 'id="btnShareFriendDoneClose"' in io.open(
+            os.path.join(ROOT, "app", "file_graph", "web", "index.html"), encoding="utf-8"
+        ).read(),
+    )
+    check(
+        "完成后不残留旧发送区",
+        'form.closest(".actions").style.display = "none"' in _graph_js,
+    )
+    # 注释吞掉下一行声明：`// ... var form = ...` 让 if (form) 抛 ReferenceError，
+    # 结果就是分享成功了却什么都不显示（用户看到的就是「没有关闭 / 查看记录」）。
+    _swallowed = [
+        ln
+        for ln in _graph_js.splitlines()
+        if ln.strip().startswith("//") and re.search(r"\bvar\s+\w+\s*=", ln)
+    ]
+    check("注释没有吞掉声明", not _swallowed, str(_swallowed[:2]))
+
+    print()
     if _saved_detail is None:
         _settings.remove("ui/friends_detail_open")
     else:

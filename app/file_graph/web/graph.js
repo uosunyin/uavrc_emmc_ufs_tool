@@ -270,10 +270,24 @@
     var doneChat = $("btnShareFriendDoneChat");
     if (doneChat) {
       doneChat.onclick = function () {
-        $("shareFriendModal").classList.remove("show");
-        if (lastSharedPeerId) {
-          call("openChatWithPeer", lastSharedPeerId);
+        if (!lastSharedPeerId) {
+          return;
         }
+        // 先发跳转再关弹窗：桥接返回非空字符串表示失败（未登录 / 好友页没就绪），
+        // 此时把原因留在弹窗里，而不是关掉窗口让用户以为跳过去了。
+        call("openChatWithPeer", lastSharedPeerId)
+          .then(function (err) {
+            if (err) {
+              var errBox = $("shareFriendErr");
+              errBox.textContent = String(err);
+              errBox.style.display = "";
+              return;
+            }
+            $("shareFriendModal").classList.remove("show");
+          })
+          .catch(function () {
+            $("shareFriendModal").classList.remove("show");
+          });
       };
     }
     var okF = $("btnShareFriendOk");
@@ -303,7 +317,8 @@
           }
           lastSharedPeerId = picked.value;
           setStatus("已分享给好友");
-          // 发送区收起，换成「关闭 / 查看分享记录」          var form = $("btnShareFriendOk");
+          // 发送区收起，换成「关闭 / 查看分享记录」
+          var form = $("btnShareFriendOk");
           if (form) {
             form.closest(".actions").style.display = "none";
           }

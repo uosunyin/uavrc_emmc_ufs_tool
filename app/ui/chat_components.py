@@ -617,10 +617,11 @@ class MessageBubble(QtWidgets.QWidget):
         return lbl
 
     def _attach_receive_actions(self, card: ShareCard) -> None:
-        """接收侧的卡片补上「下载」「保存到我的云盘」。
+        """接收侧的卡片补上「保存到我的云盘 / 设备档案」与「下载」。
 
-        以前只有一个「另存为」，且对 ``vault:`` 引用什么都不做：好友发来的文件
-        既下不下来，也存不进自己的云盘。
+        好友分享的是一整个设备档案时，主按钮是「保存到我的设备档案」：对方想要的
+        是这台设备出现在自己名下，而不是一堆散文件；下载作为次按钮，落进
+        「下载/<档案名>/」。
         """
         if self._who == "me":
             return
@@ -628,6 +629,18 @@ class MessageBubble(QtWidgets.QWidget):
         has_ref = ref.startswith("vault:")
         has_entity = bool(str(self._extra().get("entity_id") or ""))
         if not has_ref and not has_entity:
+            return
+        if has_entity and not has_ref:
+            cp = card.add_action(
+                self._t_zh and "保存到我的设备档案" or "Save to my device archive",
+                icon_key="cloud",
+                key="copy",
+            )
+            cp.clicked.connect(lambda: self.share_copy_requested.emit(dict(self._payload)))
+            dl = card.add_action(
+                self._t_zh and "下载到本地" or "Download", icon_key="download", key="download"
+            )
+            dl.clicked.connect(lambda: self.share_download_requested.emit(dict(self._payload)))
             return
         if has_ref:
             dl = card.add_action(

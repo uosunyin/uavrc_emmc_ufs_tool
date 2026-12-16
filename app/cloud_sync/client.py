@@ -158,6 +158,14 @@ class CloudSyncClient:
         info = self._call("POST", "/messages/share/presign-download", {"ref_id": ref_id}, timeout=30)
         return self._download_from_info(info, dest_path, progress_cb=progress_cb)
 
+    def list_shared_archive_files(self, entity_id: str) -> Dict[str, Any]:
+        """好友分享给我的设备档案里有哪些云端文件（下载到「下载/<档案名>/」用）。"""
+        eid = str(entity_id or "")
+        if not eid:
+            return {"items": []}
+        q = urllib.parse.quote(eid)
+        return self._call("GET", f"/messages/share/archive-files?entity_id={q}", None, timeout=30)
+
     def report_share_receipt(self, message_id: str, action: str) -> Dict[str, Any]:
         """告诉服务端「我已下载 / 已保存」，发送方的卡片据此显示回执。
 

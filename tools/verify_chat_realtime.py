@@ -22,6 +22,7 @@ import os
 import sys
 import tempfile
 import time
+from datetime import datetime
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -229,6 +230,23 @@ def main() -> int:
     _client_src2 = _io.open(os.path.join(ROOT, "app", "cloud_sync", "client.py"), encoding="utf-8").read()
     check("客户端有上报方法", "def report_share_receipt" in _client_src2)
 
+    # 档案分享：主按钮是「保存到我的设备档案」，下载降为次按钮。
+    _arch_mb = _MB(who="peer", payload={"id": "r9", "kind": "share_archive", "body": "Mi11",
+                                       "extra": {"entity_id": "e1"}}, t_zh=True)
+    _card = _arch_mb._build_body()
+    _actions = [str(b.text()) for b in _card.findChildren(QtWidgets.QPushButton)]
+    check("档案分享主按钮是保存到档案", _actions and "设备档案" in _actions[0], str(_actions))
+    check("档案分享也有下载", any("下载" in a for a in _actions), str(_actions))
+    _arch_en = _MB(who="peer", payload={"id": "r9", "kind": "share_archive", "body": "Mi11",
+                                       "extra": {"entity_id": "e1"}}, t_zh=False)
+    _en_card = _arch_en._build_body()
+    _en_actions = [str(b.text()) for b in _en_card.findChildren(QtWidgets.QPushButton)]
+    check(
+        "档案分享按钮英文无汉字",
+        all(not any("\u4e00" <= ch <= "\u9fff" for ch in a) for a in _en_actions),
+        str(_en_actions),
+    )
+
     print("[3] 错误分类：只有明确的鉴权错误才算登录失效")
     check("NET → 网络失败", classify_api_error({"error": {"code": "NET"}}) == "network_failed")
     check(
@@ -336,7 +354,9 @@ def main() -> int:
     print("[7] 时间格式与日期标签（中英成对）")
     check("HH:mm 本地时间", format_time_hhmm("2026-12-15T10:30:00+00:00") != "", format_time_hhmm("2026-12-15T10:30:00+00:00"))
     check("空时间戳不画占位", format_time_hhmm("") == "", repr(format_time_hhmm("")))
-    today = day_key("2026-12-15T10:00:00")
+    # 传本地时区的时间串：day_key 与 format_day_label 都会转成本地日期，
+    # 裸 naive 串会被当成 UTC，UTC+8 的傍晚就会算成次日。
+    today = day_key(datetime.now().astimezone().isoformat())
     check("今天标签（中）", format_day_label(today + "T10:00:00", zh=True) == "今天", format_day_label(today + "T10:00:00", zh=True))
     check("今天标签（英）", format_day_label(today + "T10:00:00", zh=False) == "Today", format_day_label(today + "T10:00:00", zh=False))
 
@@ -413,7 +433,8 @@ def main() -> int:
             None,
             {
                 "device_archives": [{"id": "e7", "name": "Mi11 主板A"}],
-                "resolve_entity_share": lambda kind, eid: ("", "Mi11 主板A", {"entity_id": eid}),
+                # 解析器给的是**云端**清单（2 个文件），不是本地全量的 4 个。
+                "resolve_entity_share": lambda kind, eid: ("", "Mi11 主板A", {"entity_id": eid, "file_count": 2}),
             },
             lambda zh, en: zh,
         )
@@ -422,7 +443,11 @@ def main() -> int:
     check("选中档案 → 带 entity_id", (_picked_dev or {}).get("entity_id") == "e7", str(_picked_dev))
     check("选中档案 → 标题是档案名", (_picked_dev or {}).get("title") == "Mi11 主板A", str(_picked_dev))
     check("选中档案 → 无引用时 file_ref 为空", (_picked_dev or {}).get("file_ref") == "", str(_picked_dev))
-    check("选中档案 → 带文件数", ((_picked_dev or {}).get("extra") or {}).get("file_count") == 4, str(_picked_dev))
+    check(
+        "选中档案 → 文件数取云端清单",
+        ((_picked_dev or {}).get("extra") or {}).get("file_count") == 2,
+        str(_picked_dev),
+    )
 
     shared = share_row_from_payload(
         {"file_ref": "vault:r1", "body": "f.bin", "extra": {"title": "f.bin", "entity_id": "e1"}}
